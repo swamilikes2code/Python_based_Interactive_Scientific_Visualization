@@ -615,6 +615,8 @@ class SINDyEngine:
                 model_b.fit(X_b, t=t_dummy, x_dot=dX_b, feature_names=names)
             except Exception as e:
                 print(f"[Ensemble] bootstrap {b} failed: {e}")
+                if progress_callback:
+                    progress_callback(b + 1, n_bootstrap)
                 continue
 
             successful_bootstraps += 1

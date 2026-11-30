@@ -11,10 +11,12 @@
 #
 # Press Ctrl+C once to stop BOTH processes cleanly.
 
-URL="http://127.0.0.1:8080"
+cd "$(dirname "$0")" || exit 1
+PORT="${PORT:-8080}"
+URL="http://127.0.0.1:$PORT"
 
 echo "🚀 Starting Bokeh server..."
-bokeh serve --allow-websocket-origin=127.0.0.1:8080 SINDy.py &
+python3 -m bokeh serve --allow-websocket-origin="127.0.0.1:$PORT" --allow-websocket-origin="localhost:$PORT" SINDy.py &
 BOKEH_PID=$!
 
 echo "🚀 Starting Flask app..."
@@ -27,17 +29,30 @@ cleanup() {
     echo "🛑 Stopping..."
     kill "$BOKEH_PID" "$FLASK_PID" 2>/dev/null || true
     wait "$BOKEH_PID" "$FLASK_PID" 2>/dev/null || true
-    exit
 }
-trap cleanup SIGINT SIGTERM
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-# ── Auto-open browser ────────────────────────────────────────────────
-# Wait a few seconds for Flask/Bokeh to actually start listening before
-# opening the tab — opening too early would just show "connection refused".
-sleep 3
-echo "🌐 Opening $URL ..."
-open "$URL" 2>/dev/null || xdg-open "$URL" 2>/dev/null
-# `open` = macOS, `xdg-open` = Linux fallback (in case you switch OS later)
+# On a slow VM either process can take several seconds to start listening.
+while kill -0 "$BOKEH_PID" 2>/dev/null && kill -0 "$FLASK_PID" 2>/dev/null; do
+    if ( : >"/dev/tcp/127.0.0.1/$PORT" && : >/dev/tcp/127.0.0.1/5006 ) 2>/dev/null; then
+        echo "SINDy is ready at $URL"
+        if [[ "$(uname -s)" == Darwin ]]; then
+            open "$URL" 2>/dev/null
+        elif [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+            xdg-open "$URL" 2>/dev/null
+        fi
+        break
+    fi
+    sleep 0.25
+done
 
 # Wait for both processes — script stays alive until either exits or Ctrl+C.
-wait $BOKEH_PID $FLASK_PID
+while kill -0 "$BOKEH_PID" 2>/dev/null && kill -0 "$FLASK_PID" 2>/dev/null; do
+    sleep 1
+done
+if ! kill -0 "$BOKEH_PID" 2>/dev/null; then
+    wait "$BOKEH_PID"
+else
+    wait "$FLASK_PID"
+fi
