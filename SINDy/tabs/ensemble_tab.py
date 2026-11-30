@@ -8,8 +8,6 @@
 # often each candidate term survives thresholding (inclusion frequency)
 # and how stable its coefficient is across resamples.
 #
-# Deliberately synchronous — this is a local-dev experiment, not a
-# deployed feature, so no background-thread/executor machinery here.
 
 # Step-by-Step ConceptOriginal Data:
 # You have $m$ original data points ($m$ rows in the CSV).
@@ -37,11 +35,20 @@
 # =============================================================================
 
 import html
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from threading import Event
+
+from bokeh.io import curdoc
 
 from bokeh.models import (ColumnDataSource, Button, Select, Div, Slider,
                           DataTable, TableColumn, Span)
 from bokeh.layouts import column, row
 from bokeh.plotting import figure
+
+
+# Queue fits across sessions rather than saturating a small VM.
+_ensemble_executor = ThreadPoolExecutor(max_workers=1)
 
 
 def _ensemble_label(run_id, ensemble_number, n_bootstrap):
@@ -208,7 +215,20 @@ def ensemble_tab_layout(engine, trained_model_storage):
                 _ensemble_option_map[label] = (run_id, i)
         return opts
 
+    doc = curdoc()
+    closed = Event()
+    active_job = None
+
+    def session_closed(session_context):
+        closed.set()
+        if active_job is not None:
+            active_job.cancel()
+
+    doc.on_session_destroyed(session_closed)
+
     def on_model_select_change(attr, old, new):
+        if active_job is not None:
+            return
         btn_run.disabled = not bool(new)
         progress_div.text = "<i>Ready to run ensemble on this model.</i>" if new else "<i>Select a model to start.</i>"
 
@@ -250,138 +270,57 @@ def ensemble_tab_layout(engine, trained_model_storage):
 
 
     def on_run_click():
-        # Guard: no run currently selected in the model_select widget ->
-        # nothing to do.
-        if not model_select.value:
+        nonlocal active_job
+        if not model_select.value or active_job is not None:
             return
-
-        # model_select.value is a display string like "Run #1" -> extract
-        # the integer run_id.
         run_id = int(model_select.value.replace("Run #", ""))
-
-        # Look up the stored data for this run (model, plot_data,
-        # feature_names, ensemble_runs, ...).
         run_data = trained_model_storage.get(run_id)
-
-        # Defensive check: run_id might no longer exist (e.g. deleted from
-        # storage between page load and clicking Run) -> abort with warning.
         if run_data is None:
-            progress_div.text = "<span style='color:red;'>⚠ Model no longer available.</span>"
+            progress_div.text = "<i>Model no longer available.</i>"
             return
 
-        # Disable the "Run" button to prevent duplicate clicks while
-        # computation is in progress (fit_ensemble runs synchronously and
-        # can take a while — see the module docstring).
-        btn_run.disabled = True
-        n_boot = n_bootstrap_s.value  # number of bootstrap samples from the slider
+        plot_data = run_data["plot_data"]
+        trajectories = plot_data.get("trajectories") or [(plot_data["X"], plot_data["t"])]
+        n_boot = int(n_bootstrap_s.value)
+        btn_run.disabled = model_select.disabled = n_bootstrap_s.disabled = True
         progress_div.text = f"<i>Running {n_boot} bootstrap samples…</i>"
 
-        # Pull out the model's original training configuration (library
-        # type, polynomial degree, threshold) and the data it was fit on.
-        plot_data = run_data['plot_data']
-        names = run_data['feature_names']
-        lib_type = run_data['lib_type']
-        poly_degree = run_data['poly_degree']
-        threshold = run_data['threshold']
+        def check_session(done, total):
+            if closed.is_set():
+                raise RuntimeError("Session closed")
 
-        # --- Recover the ORIGINAL (unpooled) trajectory list, if available ---
-        # train_tab.py now stores the raw list of (X_i, t_i) pairs — one per
-        # uploaded initial condition — under plot_data['trajectories'], in
-        # addition to the already-pooled plot_data['X']/plot_data['t'] used
-        # for plotting. fit_ensemble needs the UNPOOLED list so it can
-        # differentiate each trajectory on its own continuous time axis
-        # (exactly like fit_model does) instead of differentiating across
-        # a seam where t restarts at 0 for the next file.
-        #
-        # Backward compatibility: runs trained before this field existed
-        # only have the pooled X/t. In that case, fall back to treating the
-        # pooled data as a single trajectory — this reproduces the OLD
-        # (single-trajectory) behavior exactly, so old runs don't break,
-        # they just don't get the multi-IC-aware bootstrap improvement.
-        trajectories = plot_data.get('trajectories') or \
-            [(plot_data['X'], plot_data['t'])]
+        def finish(future):
+            nonlocal active_job
+            active_job = None
+            model_select.disabled = n_bootstrap_s.disabled = False
+            btn_run.disabled = not bool(model_select.value)
+            if trained_model_storage.get(run_id) is not run_data:
+                progress_div.text = "<i>The selected training run was deleted.</i>"
+                return
+            try:
+                result = future.result()
+            except Exception as error:
+                progress_div.text = f"<span style='color:red;'>Ensemble error: {html.escape(str(error))}</span>"
+                return
+            saved = run_data.setdefault("ensemble_runs", [])
+            saved.append(result)
+            ensemble_view_run.options = _build_global_ensemble_options()
+            ensemble_view_run.visible = True
+            ensemble_view_run.value = _ensemble_label(run_id, len(saved), n_boot)
 
-        # Split into "primary" trajectory (positional args expected by
-        # fit_ensemble) and "extra" trajectories (optional kwarg). This
-        # mirrors exactly how train_tab.py calls engine.fit_model().
-        X0, t0 = trajectories[0]
-        extra = trajectories[1:] or None
+        def schedule_finish(future):
+            if not closed.is_set():
+                doc.add_next_tick_callback(partial(finish, future))
 
-        try:
-            # Actually compute the ensemble (this is the expensive/slow
-            # part — n_bootstrap independent SINDy fits, run synchronously).
-            result = engine.fit_ensemble(
-                X0, t0, poly_degree, threshold, names,
-                lib_type=lib_type, n_bootstrap=n_boot,
-                # Deterministic-but-varied seed: unique per run_id AND per
-                # ensemble attempt within that run, so re-running ensembles
-                # on the same run doesn't silently reuse the same seed.
-                random_seed=run_id * 13 + len(run_data.get('ensemble_runs', [])) * 7,
-                # Pass along any additional initial-condition trajectories
-                # so the block bootstrap respects trajectory boundaries
-                # (see _make_blocks_multi) and never differentiates across
-                # a file seam.
-                extra_trajectories=extra,
-            )
+        active_job = _ensemble_executor.submit(
+            engine.fit_ensemble, *trajectories[0], run_data["poly_degree"],
+            run_data["threshold"], run_data["feature_names"],
+            lib_type=run_data["lib_type"], n_bootstrap=n_boot,
+            random_seed=run_id * 13 + len(run_data.get("ensemble_runs", [])) * 7,
+            extra_trajectories=trajectories[1:] or None, progress_callback=check_session,
+        )
+        active_job.add_done_callback(schedule_finish)
 
-            # Persist this new ensemble result into storage. setdefault
-            # ensures 'ensemble_runs' key exists (creates [] if missing)
-            # before appending, so this works even for runs that started
-            # with no ensemble_runs key at all.
-            run_data.setdefault('ensemble_runs', []).append(result)
-
-            # Rebuild the ENTIRE option list (across all runs, not just the
-            # current run_id) — the dropdown is global, showing ensembles
-            # from every trained run so the user can compare across runs.
-            opts = _build_global_ensemble_options()
-            ensemble_view_run.options = opts
-            ensemble_view_run.visible = True  # enable dropdown now that at least one option exists
-
-            # Build the label for the ensemble we just computed, so we can
-            # select it in the dropdown. len(run_data['ensemble_runs']) is
-            # used (not n_boot) because it reflects the 1-indexed position
-            # of this new result within THIS run's list, matching how
-            # _build_global_ensemble_options() generates labels
-            # ("Ensemble #{i+1}").
-            new_label = _ensemble_label(
-                run_id, len(run_data['ensemble_runs']), n_boot)
-
-            # Setting .value to this new label triggers
-            # on_ensemble_view_run_change via on_change, because this label
-            # is guaranteed unique/new (never existed before) — Bokeh WILL
-            # fire the callback. (Contrast with the earlier bug: setting
-            # .value to something IDENTICAL to the current value causes
-            # Bokeh to skip on_change entirely.)
-            ensemble_view_run.value = new_label
-
-            # Defensive/explicit call: even though on_change is expected to
-            # fire and call _render_results itself, call it directly here
-            # too, guaranteeing the UI updates regardless of any Bokeh
-            # timing/event-order edge case.
-            _render_results(result, run_data)
-
-            n_success = result.get('n_successful_bootstrap', n_boot)
-            n_failed = result.get('n_failed_bootstrap', n_boot - n_success)
-            if n_failed:
-                progress_div.text = (
-                    "<b style='color:#d97706;'>⚠ Ensemble complete: "
-                    f"{n_success}/{n_boot} fits succeeded; {n_failed} failed. "
-                    "Inclusion frequencies use successful fits only.</b>"
-                )
-            else:
-                progress_div.text = (
-                    f"<b style='color:#27ae60;'>✅ Ensemble complete: "
-                    f"{n_success}/{n_boot} fits succeeded.</b>"
-                )
-        except Exception as e:
-            # Catch-all: any failure during fit_ensemble (bad data,
-            # numerical error, etc.) is shown to the user instead of
-            # crashing the callback silently.
-            progress_div.text = f"<span style='color:red;'>⚠ Ensemble error: {e}</span>"
-        finally:
-            # Always re-enable the button, whether the run succeeded or failed.
-            btn_run.disabled = False
-            
     def _render_results(result, run_data=None):
         _current_result[0] = result
         _current_run_data[0] = run_data
@@ -493,6 +432,8 @@ def ensemble_tab_layout(engine, trained_model_storage):
         """Get the runs from train_tab through trained_model_storage (shared for all tabs)"""
         opts = [f"Run #{i}" for i in sorted(trained_model_storage.keys())]
         model_select.options = opts
+        if model_select.value not in opts:
+            model_select.value = ""
 
         if not opts:
             progress_div.text = "<i>No trained models available. Train a model first.</i>"

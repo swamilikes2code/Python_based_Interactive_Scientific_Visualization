@@ -7,12 +7,6 @@ from tabs.train_tab import train_tab_layout
 from engine.sindy_model import SINDyEngine
 from bokeh.models import Tabs, TabPanel
 from bokeh.plotting import curdoc
-import os
-import sys
-
-# Match the existing STEM modules: the public Bokeh route is derived from this
-# filename, so ``bokeh serve SINDy.py`` exposes the app at /SINDy.
-sys.path.append(os.path.dirname(__file__))
 
 
 def build_app():

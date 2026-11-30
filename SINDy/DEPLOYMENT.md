@@ -18,7 +18,7 @@ python3.13 -m venv lehigh_stem_modules
 python -m pip install --upgrade pip
 python -m pip install -r SINDy/requirements.txt
 python -m pip check
-python -m unittest discover -s SINDy/tests -v
+(cd SINDy && python -m unittest discover -s tests -v)
 ```
 
 The virtual environment is server-local and must not be committed.
@@ -39,10 +39,14 @@ from the entrypoint filename.
 
 ## 3. Verify
 
+From the repository root:
+
 ```bash
 curl --fail --silent --output /dev/null https://srrweb.cc.lehigh.edu/app/SINDy
 curl --fail --silent --output /dev/null https://srrweb.cc.lehigh.edu/SINDy
-curl --fail --silent --output /dev/null https://srrweb.cc.lehigh.edu/SINDy/autoload.js
+python -c 'from bokeh.client import pull_session
+with pull_session(url="https://srrweb.cc.lehigh.edu/SINDy") as session:
+    assert session.document.roots, "Empty SINDy document"'
 ```
 
 Finally, open `https://srrweb.cc.lehigh.edu/app/SINDy` and confirm that the
