@@ -5,15 +5,14 @@ Created on Wed Jul 29 10:19:17 2020
 
 @author: annamoragne
 """
-import networkx as nx
 import numpy as np
 import math
 from scipy.integrate import solve_ivp
 from bokeh.io import curdoc
 from bokeh.layouts import row, column
-from bokeh.models import (ColumnDataSource, Slider, TableColumn, DataTable, Button, TabPanel, Tabs, GraphRenderer, Div, Arrow, OpenHead, 
+from bokeh.models import (ColumnDataSource, Slider, TableColumn, DataTable, Button, TabPanel, Tabs, GraphRenderer, StaticLayoutProvider, Div, Arrow, OpenHead,
                           BoxSelectTool, Scatter, EdgesAndLinkedNodes, HoverTool, MultiLine, NodesAndLinkedEdges, Plot, Range1d, TapTool, ResetTool, Spacer, EdgesOnly)
-from bokeh.plotting import figure, from_networkx
+from bokeh.plotting import figure
 from math import exp
 from bokeh.palettes import Spectral4, Colorblind8
 from bokeh.models.annotations import LabelSet
@@ -55,7 +54,7 @@ health_capacity=150 #number of people the hospital can handle at one time in the
 hcd=1 #health capacity effecting the death rate
 hcr=1 #health capacity effecting the recovery rate
 # A grid of time points (in days)
-t = np.linspace(0, 365, 365) #365 days
+t = np.arange(366) #365 days
 t_vac=365 #time at which vaccine is introduced
 
 def vac_freq(t_vac, current_time, vaccination_rate): #function that gives the vaccine rate, it will be 0 before the vaccine is introduced and 0.01 after the vaccine is introduced
@@ -92,7 +91,7 @@ y0 = S0, E0, Ia_uk0, Ia_k0, Is_nh0, Is_h0, R0, D0
 ret = solve_ivp(deriv, t_span=(0,365), y0=y0, t_eval=t, args=(N, vaccination_rate_t0, beta_A_uk, beta_A_k, beta_S_nh, beta_S_h, gamma, gamma_hosp, nat_death, death_rate_S, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate_inc, t_vac, health_capacity))
 S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = ret.y #solving the system of ODEs
 #Creating a data source for all of class values over time 
-sourcePops=ColumnDataSource(data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h, R=R, D=D, hc=([health_capacity]*365)))
+sourcePops=ColumnDataSource(data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h, R=R, D=D, hc=([health_capacity]*len(t))))
 #hover_line=HoverTool(names=["S_line", "E_line"])
 #creating a graph with lines for the different classes of the model
 # pops=figure(title="SEIR Model Class Populations", x_axis_label="Time (in days)", y_axis_label="Proportion of people in each class", tools=TOOLS, aspect_ratio=4/3, height=450, width=600, margin=(10, 20, 10, 40))
@@ -177,7 +176,7 @@ def update_data(attr, old, new): #when slider values are adjusted this function 
     #re-solving the system of ODEs with the new parameter values from the sliders
     ret = solve_ivp(deriv, t_span=(0,365), y0=y0, t_eval=t, args=(N, vaccination_rate_t, A_infect_rate, A_k_infect, S_infect_rate, beta_S_h, recov_rate, gamma_hosp, nat_death, death_rate, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate, vaccine, health_cap))
     S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = ret.y
-    sourcePops.data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h,  R=R, D=D, hc=([health_cap]*365))
+    sourcePops.data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h,  R=R, D=D, hc=([health_cap]*len(t)))
     data_for_table.data=dict(names=rate_names, values=[nat_birth, nat_death, N, A_infect_rate, beta_A_k, S_infect_rate, beta_S_h, return_rate, E_to_I_forA, E_to_I_forS, "0.001*t*"+str(test_rate), hosp, recov_rate, gamma_hosp, death_rate, death_rate_hosp, np.around(vaccination_rate_t, 3), 1-sd])
 
 #this calls the update_data function when slider values are adjusted
@@ -194,23 +193,21 @@ widgets=column(A_infection_rate_slide, A_k_infection_rate_slide, S_infection_rat
 #NETWORK GRAPH (will be first tab)
 class_names=['Susceptible', 'Exposed', 'Unknown Asymptomatic Infected', 'Known Asymptomatic', 'Non-Hospitalized Symptomatic', 'Hospitalized Infected', 'Recovered', 'Dead']
 needed_edges=[(0, 1), (0, 7), (0, 6), (1, 2), (1,4), (2, 3), (2,6), (2,7), (3, 6), (3,7), (4,5), (4,6), (4,7), (5,6), (5,7), (6,7), (6,0)] #coordinate pairs that represent an edge going from the #x node to the #y node in each pair
-practice_sizes=[5, 10, 15, 20, 25, 30, 35, 40] #temporary numbers just to set up the graph
-
-#Creating the network graph
-G=nx.DiGraph()
-G.add_nodes_from(range(8), name=class_names)
-G.add_edges_from(needed_edges)
-# plot = Plot(height=450, width=450, margin=(10, 5, 5, 20),
-#             x_range=Range1d(-1.3,2.7), y_range=Range1d(-1.6,1.2))
-
 plot = Plot(height=350, width=350, x_range=Range1d(-1.3,2.7), y_range=Range1d(-1.6,1.2))
 plot.title.text = "Class Populations for Infectious Disease Outbreak"
 # plot.title.text_font_size='14pt'
-graph_renderer = from_networkx(G, nx.circular_layout, scale=1, center=(0,0))
+graph_renderer = GraphRenderer()
+angles = np.arange(len(class_names)) * (2 * np.pi / len(class_names))
+graph_renderer.layout_provider = StaticLayoutProvider(graph_layout={
+    i: (np.cos(angle), np.sin(angle)) for i, angle in enumerate(angles)
+})
+graph_renderer.node_renderer.data_source.data = dict(index=list(range(len(class_names))))
+graph_renderer.edge_renderer.data_source.data = dict(
+    start=[a for a, b in needed_edges], end=[b for a, b in needed_edges]
+)
 
 #creating the nodes/circles for the network graph
 graph_renderer.node_renderer.data_source.add(Colorblind8, 'color')
-graph_renderer.node_renderer.data_source.add(practice_sizes, 'size')
 graph_renderer.node_renderer.glyph = Scatter(size='size', fill_color='color')
 graph_renderer.node_renderer.data_source.data['name'] =['Susceptible', 'Exposed', 'Unknown Asymptomatic Infected', 'Known Asymptomatic Infected', 'Non-Hospitalized Symptomatic Infected', 'Hospitalized Symptomatic Infected', 'Recovered', 'Dead']
 graph_renderer.node_renderer.selection_glyph = Scatter(size='size', fill_color=Spectral4[2])
@@ -237,17 +234,13 @@ plot.add_layout(labels)
 plot.renderers.append(graph_renderer)
 
 #solving the system of ODEs with original parameters to determine size of nodes
-ret = solve_ivp(deriv, t_span=(0,365), y0=y0, t_eval=t, args=(N, vaccination_rate_t0, beta_A_uk, beta_A_k, beta_S_nh, beta_S_h, gamma, gamma_hosp, nat_death, death_rate_S, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate_inc, t_vac, health_capacity))
 Sb, Eb, Ia_ukb, Ia_kb, Is_nhb, Is_hb, Rb, Db = ret.y
 
 #creating slider for the time
 # time_slider=Slider(start=0, end=365, value=0, step=1, title="Time (in Days)", width=500, margin=(10, 10, 10, 20))
 time_slider=Slider(start=0, end=365, value=0, step=1, title="Time (in Days)", width=320)
 start_vals=[Sb[0]/2.3, Eb[0], Ia_ukb[0], Ia_kb[0], Is_nhb[0], Is_hb[0], Rb[0]/2.3, Db[0]]
-current_source=ColumnDataSource(data=dict(sizes=start_vals))
-#updating the node sizes
-graph_renderer.node_renderer.data_source.add(current_source.data['sizes'], 'size')
-graph_renderer.node_renderer.glyph = Scatter(size='size', fill_color='color')
+graph_renderer.node_renderer.data_source.data['size'] = start_vals
 
 #when edge is hovered over, will display a description of the movement of individuals along that edge
 
@@ -290,27 +283,21 @@ def update_data_bubble(attr, old, new): #when time slider value changes the grap
     new_dict=[newS/2.3, newE, newI1, newI2, newI3, newI4, newR/2.3, newD]
     new_bar=[newS/1000, newE/1000, newI1/1000, newI2/1000, newI3/1000, newI4/1000, newR/1000, newD/1000]
     #updating graph values
-    current_source.data=dict(sizes=new_dict)
+    graph_renderer.node_renderer.data_source.data["size"] = new_dict
     bar_source.data=dict(tall=new_bar, names=class_names, colors=Colorblind8)
-    graph_renderer.node_renderer.data_source.add(current_source.data['sizes'], 'size')
-    graph_renderer.node_renderer.glyph = Scatter(size='size', fill_color='color')
-    
-def animate_update(): #this function animates the graph by continually increasing the time point being looked at 
-    day = time_slider.value
-    if day <= 365:
-        new_dict=[Sb[day]/2.3, Eb[day], Ia_ukb[day], Ia_kb[day], Is_nhb[day], Is_hb[day], Rb[day]/2.3, Db[day]]
-        new_bar=[Sb[day]/1000, Eb[day]/1000, Ia_ukb[day]/1000, Ia_kb[day]/1000, Is_nhb[day]/1000, Is_hb[day]/1000, Rb[day]/1000, Db[day]/1000]
-        current_source.data=dict(sizes=new_dict)
-        bar_source.data=dict(tall=new_bar, names=class_names, colors=Colorblind8)
-        graph_renderer.node_renderer.data_source.add(current_source.data['sizes'], 'size')
-        graph_renderer.node_renderer.glyph = Scatter(size='size', fill_color='color')
-        time_slider.value = day+1 #progress to next time unit
-        
+
+def animate_update():
+    if time_slider.value < time_slider.end:
+        time_slider.value += 1
+    else:
+        animate()  # Stop the periodic callback at the final day.
 
 callback_id = None
 def animate(): #this function calls the animate_update() function to animate when the button is pressed
     global callback_id
     if button.label == '► Play':
+        if time_slider.value == time_slider.end:
+            time_slider.value = 0
         button.label = '❚❚ Pause'
         callback_id = curdoc().add_periodic_callback(animate_update, 100)
     else:
