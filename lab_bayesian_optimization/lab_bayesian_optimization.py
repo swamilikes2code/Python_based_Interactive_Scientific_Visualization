@@ -1,18 +1,9 @@
 import numpy as np
 import threading
-import warnings
 from functools import partial
 import csv
 import io
 import base64
-
-from skopt import Optimizer
-from skopt.space import Real
-from skopt.learning import (
-    GaussianProcessRegressor,
-    RandomForestRegressor,
-    ExtraTreesRegressor,
-)
 
 from bokeh.plotting import figure, curdoc
 from bokeh.layouts import column, row
@@ -31,8 +22,6 @@ from bokeh.models import (
     CustomJS,
 )
 
-# --- Suppress scikit-optimize warnings ---
-warnings.filterwarnings("ignore", category=UserWarning)
 
 # --- Global State ---
 optimizer = None
@@ -45,7 +34,7 @@ TOLERANCE = 1e-4    # Stopping threshold
 
 # --- Global State for Advanced Logic ---
 best_observed_x = None
-best_observed_y_internal = -float('inf')  # Start with negative infinity for maximization
+best_observed_y_internal = float("inf")
 optimization_stagnation_count = 0
 current_restarts_count = 0
 MAX_RESTARTS = 3
@@ -109,17 +98,22 @@ def on_num_params_change(attr, old, new):
 
 def on_initial_data_change(attr, old, new):
     """Shows/hides rows for entering initial data."""
-    num_to_show = new or 0
+    num_to_show = int(new or 0)
     initial_data_header_row.visible = (num_to_show > 0)
-    active_param_indices = [i for i in range(num_params_spinner.value)]
-    
-    for i in range(MAX_INITIAL_POINTS):
-        row_visible = i < num_to_show
-        initial_data_rows[i].visible = row_visible
-        if row_visible:
-            for j in range(MAX_PARAMS):
-                initial_param_inputs[i][j].visible = (j in active_param_indices)
-            
+    num_params = int(num_params_spinner.value)
+    for i in range(num_to_show):
+        if i == len(initial_data_rows):
+            initial_param_inputs.append([])
+            initial_objective_inputs.append(Spinner(width=80, step=0.01, value=None))
+            initial_data_rows.append(row(sizing_mode="stretch_width"))
+        cells = initial_param_inputs[i]
+        for j in range(len(cells), num_params):
+            cells.append(Spinner(width=80, step=0.01, value=None,
+                                 low=param_low_spinners[j].value,
+                                 high=param_high_spinners[j].value))
+        initial_data_rows[i].children = cells[:num_params] + [initial_objective_inputs[i]]
+    # Keep detached cells so shrinking and expanding the grid preserves edits.
+    initial_data_layout.children = [initial_controls, *initial_data_rows[:num_to_show]]
     update_initial_points_warning(new)
     update_initial_random_points_info()
 
@@ -149,8 +143,10 @@ def on_param_range_change(index, attr, old, new):
     if low_val is None or high_val is None:
         return
 
-    for k in range(MAX_INITIAL_POINTS):
-        spinner_to_update = initial_param_inputs[k][index]
+    for cells in initial_param_inputs:
+        if index >= len(cells):
+            continue
+        spinner_to_update = cells[index]
         spinner_to_update.low = low_val
         spinner_to_update.high = high_val
         if spinner_to_update.value is not None:
@@ -196,7 +192,7 @@ def lock_in_setup():
     """Reads all setup widgets, creates the Optimizer, and transitions the UI."""
     global best_observed_x, best_observed_y_internal, optimization_stagnation_count, current_restarts_count
     update_status("🔄 Initializing...")
-    doc.add_next_tick_callback(lambda: set_ui_state(lock_all=True))
+    set_ui_state(lock_all=True)
 
     try:
         num_params_val = num_params_spinner.value
@@ -255,11 +251,15 @@ def lock_in_setup():
     def worker(config):
         global optimizer, dimensions, param_names, maximize_objective, experiment_history, best_observed_x, best_observed_y_internal, optimization_stagnation_count, current_restarts_count
         try:
+            from skopt import Optimizer
+            from skopt.space import Real
+            from skopt.learning import ExtraTreesRegressor, GaussianProcessRegressor, RandomForestRegressor
+
             doc.add_next_tick_callback(lambda: update_status("🔄 Step 1/4: Validating parameters..."))
             
             experiment_history = []
             best_observed_x = None
-            best_observed_y_internal = -float('inf') if config['maximize'] else float('inf')
+            best_observed_y_internal = float("inf")
             optimization_stagnation_count = 0
             current_restarts_count = 0
 
@@ -306,8 +306,7 @@ def lock_in_setup():
                 initial_ys.append(internal_y)
                 experiment_history.append((x, internal_y))
                 
-                if (maximize_objective and internal_y > best_observed_y_internal) or \
-                   (not maximize_objective and internal_y < best_observed_y_internal):
+                if internal_y < best_observed_y_internal:
                     best_observed_y_internal = internal_y
                     best_observed_x = x
 
@@ -355,6 +354,8 @@ def suggest_next_experiment():
            optimization_stagnation_count, current_restarts_count
 
     try:
+        from skopt.learning import ExtraTreesRegressor, GaussianProcessRegressor, RandomForestRegressor
+
         if optimizer is None:
             update_status("❌ Error: Optimizer is not initialized. Please reset and complete setup.", is_error=True)
             return
@@ -483,8 +484,7 @@ def submit_result():
 
     internal_result = -result_value if maximize_objective else result_value
     
-    if (maximize_objective and internal_result > best_observed_y_internal) or \
-       (not maximize_objective and internal_result < best_observed_y_internal):
+    if internal_result < best_observed_y_internal:
         best_observed_y_internal = internal_result
         best_observed_x = suggested_x
         optimization_stagnation_count = 0
@@ -557,7 +557,7 @@ def reset_all():
     
     optimizer, param_names, dimensions, experiment_history, suggested_x = None, [], [], [], None
     best_observed_x = None
-    best_observed_y_internal = -float('inf') if objective_type_select.active == 0 else float('inf')
+    best_observed_y_internal = float("inf")
     optimization_stagnation_count = 0
     current_restarts_count = 0
 
@@ -579,11 +579,10 @@ def reset_all():
         initial_data_headers[i].text = f"<b>{param_name_inputs[i].value or f'Param {i+1}'}</b>"
 
     initial_data_spinner.value = 0
-    for i in range(MAX_INITIAL_POINTS):
-        initial_objective_inputs[i].value = None
-        for j in range(MAX_PARAMS):
-            initial_param_inputs[i][j].value = None
-    
+    initial_data_rows.clear()
+    initial_objective_inputs.clear()
+    initial_param_inputs.clear()
+
     # Reset CSV file input by replacing the widget
     new_csv_file_input = FileInput(
         accept=".csv",
@@ -593,7 +592,7 @@ def reset_all():
     )
     new_csv_file_input.on_change('value', handle_csv_upload)
     csv_file_input = new_csv_file_input
-    initial_data_layout.children[1].children[1] = new_csv_file_input
+    initial_controls.children[1].children[1] = new_csv_file_input
 
     update_status("🟢 Ready. Define optimization problem.")
     set_ui_state(phase='setup')
@@ -677,18 +676,17 @@ def handle_csv_upload(attr, old, new):
             update_status(f"CSV contains {len(parsed_data)} data points, only first {MAX_INITIAL_POINTS} loaded.", is_error=False)
             parsed_data = parsed_data[:MAX_INITIAL_POINTS]
 
-        for i in range(MAX_INITIAL_POINTS):
-            initial_objective_inputs[i].value = None
-            for j in range(MAX_PARAMS):
-                initial_param_inputs[i][j].value = None
+        initial_data_spinner.value = len(parsed_data)
+        for cells in initial_param_inputs:
+            for cell in cells:
+                cell.value = None
+        for cell in initial_objective_inputs:
+            cell.value = None
 
         for i, data_point in enumerate(parsed_data):
             initial_objective_inputs[i].value = data_point["y"]
             for j, val in enumerate(data_point["x"]):
                 initial_param_inputs[i][j].value = val
-        
-        initial_data_spinner.value = len(parsed_data)
-        doc.add_next_tick_callback(partial(on_initial_data_change, 'value', None, len(parsed_data)))
 
         update_status(f"✅ Successfully loaded {len(parsed_data)} data points from CSV.", is_error=False)
         
@@ -751,14 +749,6 @@ objective_header = Div(text=f"<b>{objective_name_input.value}</b>", width=80, st
 initial_data_header_row = row(*initial_data_headers, objective_header, sizing_mode="stretch_width", visible=False)
 
 initial_data_rows, initial_param_inputs, initial_objective_inputs = [], [], []
-for i in range(MAX_INITIAL_POINTS):
-    default_low = param_low_spinners[0].value
-    default_high = param_high_spinners[0].value
-    param_inputs = [Spinner(width=80, step=0.01, value=None, low=default_low, high=default_high, visible=(j < num_params_spinner.value)) for j in range(MAX_PARAMS)]
-    obj_input = Spinner(width=80, step=0.01, value=None)
-    initial_param_inputs.append(param_inputs)
-    initial_objective_inputs.append(obj_input)
-    initial_data_rows.append(row(*param_inputs, obj_input, sizing_mode="stretch_width", visible=False))
 
 model_title = Div(text="<h4>Model Configuration</h4>")
 surrogate_select = Select(title="Surrogate Model:", value="GP", options=["GP", "RF", "ET"])
@@ -779,23 +769,21 @@ p_conv.line(x='iter', y='best_value', source=convergence_source, line_width=2)
 reset_button = Button(label="Reset Experiment", button_type="danger", width=400)
 download_csv_button = Button(label="Download Experiment Data (CSV)", button_type="default", width=250)
 
-initial_data_layout = column(
+initial_controls = column(
     initial_data_title,
     row(initial_data_spinner, csv_file_input),
     csv_format_instruction,
     initial_points_warning_div,
     initial_random_points_info_div,
     initial_data_header_row,
-    *initial_data_rows
 )
+initial_data_layout = column(initial_controls)
 
 setup_widgets = [
     num_params_spinner, objective_name_input, objective_type_select,
     surrogate_select, acq_func_select, lock_setup_button,
 ] + param_name_inputs + param_low_spinners + param_high_spinners + [
-    item for sublist in initial_param_inputs for item in sublist
-] + initial_objective_inputs + [
-    initial_data_layout, csv_file_input, csv_format_instruction, initial_points_warning_div, initial_random_points_info_div
+    initial_data_layout, csv_format_instruction, initial_points_warning_div, initial_random_points_info_div
 ]
 
 optimization_widgets = [suggest_button, actual_result_input, submit_result_button]
@@ -810,7 +798,7 @@ csv_file_input.on_change('value', handle_csv_upload)
 def on_objective_type_change(attr, old, new):
     global maximize_objective, best_observed_y_internal
     maximize_objective = (new == 0)
-    best_observed_y_internal = -float('inf') if maximize_objective else float('inf')
+    best_observed_y_internal = float("inf")
     update_direction_indicator()
 objective_type_select.on_change('active', on_objective_type_change)
 
@@ -924,7 +912,5 @@ def on_doc_ready(event):
     update_direction_indicator()
     initial_data_spinner.value = 0
     initial_data_header_row.visible = False
-    for row_widget in initial_data_rows:
-        row_widget.visible = False
 
 doc.on_event("document_ready", on_doc_ready)

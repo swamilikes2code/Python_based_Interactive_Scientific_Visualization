@@ -1,3 +1,4 @@
+from pathlib import Path
 from bokeh.models.widgets.markups import Div
 import numpy as np
 import pandas as pd
@@ -16,21 +17,9 @@ from sklearn.svm import SVC
 from sklearn.decomposition import PCA
 
 ######################### prepare dataset #########################
-master=True
-# master=False
-
-if master:
-    # Import dataset
-    df_catalysis_dataset = pd.read_csv("catalysis_visualization/data/OCM-data.csv",
-                                    index_col=0, header=0)
-else:
-    df_catalysis_dataset = pd.read_csv("./data/OCM-data.csv",
-                                    index_col=0, header=0)
-
-
-# Removing the Blank names from the data
-df_catalysis_dataset.set_index(df_catalysis_dataset.index)
-df_catalysis_dataset.drop("Blank", axis=0)
+df_catalysis_dataset = pd.read_csv(
+    Path(__file__).resolve().parent / "data" / "OCM-data.csv", index_col=0
+)
 
 # Calculating error percentage
 
@@ -507,7 +496,7 @@ def update_regression():
     reg_pre_process = PolynomialFeatures(
         degree=reg_model_choices[reg_select_model.value])
     reg_x_train = reg_pre_process.fit_transform(reg_x_train)
-    reg_x_test = reg_pre_process.fit_transform(reg_x_test)
+    reg_x_test = reg_pre_process.transform(reg_x_test)
     # Training model
     reg_ml = LinearRegression()
     reg_ml.fit(reg_x_train, reg_y_train)
@@ -933,10 +922,22 @@ tab5 = TabPanel(child=row(left_page_spacer, column(top_page_spacer, svm_layout))
 tabs = Tabs(tabs=[tab1, tab2, tab3, tab4, tab5])
 
 update()  # initial load of the data
-update_regression()
-update_unsuper_learning()
-kmean_preset()
-update_classification()
+# Train each model when its tab is first shown. Widgets refresh it thereafter.
+pending_tab_updates = {
+    2: (update_regression,),
+    3: (update_unsuper_learning, kmean_preset),
+    4: (update_classification,),
+}
+
+
+def populate_tab(attr, old, new):
+    if new in pending_tab_updates:
+        for refresh in pending_tab_updates[new]:
+            refresh()
+        del pending_tab_updates[new]
+
+
+tabs.on_change("active", populate_tab)
 curdoc().add_root(tabs)
 curdoc().title = "Catalysis Data"
 r.data_source.selected.on_change('indices', update_histogram)
