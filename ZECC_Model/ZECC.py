@@ -1,3 +1,4 @@
+from pathlib import Path
 from bokeh.io import curdoc
 import ast
 from bokeh.layouts import row, column, Spacer
@@ -27,20 +28,11 @@ mapp.scatter(x=3564845.194234, y=-948229.994036, size=10, fill_color='navy', fil
 mapp.legend.background_fill_alpha=0.5
 #if you add more locations to the spreadsheets then you will need to manually add another point on the map here
 
-master = True
-# master = False
-
-if master == True:
-    #Creating a Pandas data frame for data stored in csv files that are found in the same folder as the program is stored
-    yearly_temps_df=pd.read_csv("ZECC_Model/Yearly_Temps.csv", index_col=0, header=0) #reading in data for the monthly average temperatures for 6 different locations
-    yearly_rh_df=pd.read_csv("ZECC_Model/Yearly_RH.csv", index_col=0, header=0) #reading in data for the monthly average of relative humidity for 6 different locations
-    daily_temps_df=pd.read_csv("ZECC_Model/Hourly_Temps.csv", index_col=0, header=0) #reading in data for the hourly temperatures for one day in mid-June for 6 locations
-    daily_rh=pd.read_csv("ZECC_Model/ZECC_Daily_rh.csv", index_col=0, header=0) #reading in data for the dailt relative humidity values for each location
-else:
-    yearly_temps_df=pd.read_csv("./Yearly_Temps.csv", index_col=0, header=0) #reading in data for the monthly average temperatures for 6 different locations
-    yearly_rh_df=pd.read_csv("./Yearly_RH.csv", index_col=0, header=0) #reading in data for the monthly average of relative humidity for 6 different locations
-    daily_temps_df=pd.read_csv("./Hourly_Temps.csv", index_col=0, header=0) #reading in data for the hourly temperatures for one day in mid-June for 6 locations
-    daily_rh=pd.read_csv("./ZECC_Daily_rh.csv", index_col=0, header=0) #reading in data for the dailt relative humidity values for each location
+DATA_DIR = Path(__file__).resolve().parent
+yearly_temps_df = pd.read_csv(DATA_DIR / "Yearly_Temps.csv", index_col=0)
+yearly_rh_df = pd.read_csv(DATA_DIR / "Yearly_RH.csv", index_col=0)
+daily_temps_df = pd.read_csv(DATA_DIR / "Hourly_Temps.csv", index_col=0)
+daily_rh = pd.read_csv(DATA_DIR / "ZECC_Daily_rh.csv", index_col=0)
 
 
 TOOLS = "reset,save,box_zoom" #tools for the graphs
