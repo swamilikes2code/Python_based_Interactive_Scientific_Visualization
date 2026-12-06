@@ -1,10 +1,5 @@
 import numpy as np
-from scipy.integrate import solve_ivp
-from skopt import Optimizer
-from skopt.space import Real
-from skopt.sampler import Lhs, Sobol
 import threading
-import warnings
 from functools import partial
 
 from bokeh.plotting import figure, curdoc
@@ -27,7 +22,6 @@ from bokeh.models import (
     Spinner,
 )
 
-warnings.filterwarnings("ignore", category=UserWarning)
 
 U_M = 0.152
 U_D = 5.95e-3
@@ -158,6 +152,8 @@ def calculate_lutein_yield(C_x_final_g_per_L, C_L_final_mg_per_L):
 
 
 def _evaluate_lutein_model_objective(params):
+    from scipy.integrate import solve_ivp
+
     global TIME_HOURS
 
     C_x0, C_N0, F_in, C_N_in, I0 = params
@@ -185,6 +181,8 @@ def _evaluate_lutein_model_objective(params):
 
 
 def run_final_simulation(params_to_simulate):
+    from scipy.integrate import solve_ivp
+
     global TIME_HOURS
 
     C_x0, C_N0, F_in, C_N_in, I0 = params_to_simulate
@@ -318,6 +316,8 @@ def set_ui_state(lock_all=False):
 
 def get_current_dimensions():
     try:
+        from skopt.space import Real
+
         return [
             Real(cx0_range.value[0], cx0_range.value[1], name="C_x0"),
             Real(cn0_range.value[0], cn0_range.value[1], name="C_N0"),
@@ -385,6 +385,8 @@ def generate_initial_points():
         sampler_choice = sampler_select.value
 
         try:
+            from skopt.sampler import Lhs, Sobol
+
             seed = np.random.randint(1000)
 
             if sampler_choice == 'LHS':
@@ -517,6 +519,8 @@ def calculate_lutein_for_table():
 
 
 def _ensure_optimizer_is_ready():
+    from skopt import Optimizer
+
     global optimizer, optimization_stagnation_count, current_restarts_count
 
     dims = get_current_dimensions()
