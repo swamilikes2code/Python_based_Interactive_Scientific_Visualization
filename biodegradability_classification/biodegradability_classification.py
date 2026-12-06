@@ -4,7 +4,6 @@ from io import BytesIO
 import os
 import random
 import base64
-import copy
 import importlib
 import threading
 from math import nan
@@ -18,20 +17,8 @@ from bokeh.models.dom import HTML
 from bokeh.models.ui import SVGIcon
 from bokeh.plotting import figure, show
 from bokeh.transform import dodge
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_curve
-from sklearn.model_selection import train_test_split
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.tree import DecisionTreeClassifier
 
-from sklearn.exceptions import ConvergenceWarning
-from bokeh.util.warnings import BokehUserWarning, warnings
-from datetime import datetime
 
-#entire code timer
-start_time = datetime.now()
-warnings.simplefilter(action='ignore', category=BokehUserWarning)
-warnings.simplefilter(action='ignore', category=ConvergenceWarning)
 pubchempy = None
 Chem = None
 DataStructs = None
@@ -741,121 +728,66 @@ def update_color():
 # df is original csv, holds fingerprint list and 167 cols of fingerprint bits
 # df_display > df_subset > df_dict are for displaying table
 
-total_data_section_timer_start = datetime.now()                         # ----------- TIMER CODE
-
-read_csv_start = datetime.now()                                         # ----------- TIMER CODE
-
-# toggle whether you are testing here or running from server
-master = True
-# master = False
-
-####################################################################################################
-# Load the molecular-properties dataset immediately because it powers the
-# histogram and mandatory columns. The much larger fingerprint datasets are
-# loaded only when selected for training.
-data_prefix = "biodegradability_classification/data" if master else "./data"
-dataset_paths = tuple(
-    os.path.join(data_prefix, f"option_{index}.csv")
-    for index in range(1, 5)
-)
+data_prefix = os.path.join(os.path.dirname(__file__), "data")
+dataset_paths = tuple(os.path.join(data_prefix, f"option_{index}.csv") for index in range(1, 5))
+mandatory_columns = ["Substance Name", "SMILES", "Class"]
+hist_options = ['Class',
+                'MolWt',
+                'HeavyAtomCount',
+                'NumAliphaticCarbocycles',
+                'NumAliphaticHeterocycles',
+                'NumAliphaticRings',
+                'NumAromaticCarbocycles',
+                'NumAromaticHeterocycles',
+                'NumAromaticRings',
+                'NumHAcceptors',
+                'NumHDonors',
+                'NumHeteroatoms',
+                'NumRotatableBonds',
+                'NumSaturatedCarbocycles',
+                'NumSaturatedHeterocycles',
+                'NumSaturatedRings',
+                'RingCount',
+                'LabuteASA',
+                'MolLogP'
+                ]
 
 
 @lru_cache(maxsize=4)
 def load_dataset(data_index):
-    return pd.read_csv(
-        dataset_paths[data_index],
-        low_memory=False,
-        na_filter=False,
-        memory_map=True,
-    )
+    return pd.read_csv(dataset_paths[data_index], na_filter=False, low_memory=False, memory_map=True)
 
 
-def load_dataset_preview(data_index, rows=15):
-    if data_index == 0:
-        return load_dataset(0).iloc[:rows]
-    return pd.read_csv(
-        dataset_paths[data_index],
-        low_memory=False,
-        na_filter=False,
-        nrows=rows,
-    )
+@lru_cache(maxsize=4)
+def table_preview(data_index):
+    preview = pd.read_csv(dataset_paths[data_index], nrows=15, usecols=range(10), na_filter=False)
+    return preview.round(3) if data_index == 0 else preview
 
 
-def load_dataset_columns(data_index):
-    if data_index == 0:
-        return load_dataset(0).columns[3:].tolist()
-    return pd.read_csv(dataset_paths[data_index], nrows=0).columns[3:].tolist()
-
-
-df1 = load_dataset(0)
-
-dataset_size = len(df1)                              # ---- This section takes 1.5-2.5 to run ---- #
-                                                     # ---- This section takes 1.5-2.5 to run ---- #
-# just holding mandatory cols                        # ---- This section takes 1.5-2.5 to run ---- #
-df = df1.iloc[:, :3]                                 # ---- This section takes 1.5-2.5 to run ---- #
-####################################################################################################
-read_csv_stop = datetime.now()                                          # ----------- TIMER CODE
-elapsed_time = read_csv_stop - read_csv_start                           # ----------- TIMER CODE
-print(f"Reading in data: {elapsed_time.total_seconds():.2f} seconds") #lines 565 - 578 take 1.7-2.5 seconds
-
-# Columns that should always be shown
-mandatory_columns = ['Substance Name', 'SMILES', 'Class']
-
-# for storing data choice
-user_data = ''
+# The initial view uses only the compound metadata and histogram columns.
+df1 = pd.read_csv(dataset_paths[0], usecols=set(mandatory_columns + hist_options), na_filter=False)
+df = df1[mandatory_columns]
+dataset_size = len(df)
+user_data = ""
 user_index = 0
-data_opts = ['Molecular Properties', 'Morgan Fingerprint', 'ECFP2', 'Path Fingerprint']
-
-# Limit the dataframe to the first 15 rows
-df1_subset = df1.iloc[:15, :10].round(3)
-df2_subset = load_dataset_preview(1).iloc[:, :10]
-df3_subset = load_dataset_preview(2).iloc[:, :10]
-df4_subset = load_dataset_preview(3).iloc[:, :10]
-
-df1_tab_source = ColumnDataSource(df1_subset)
-df2_tab_source = ColumnDataSource(df2_subset)
-df3_tab_source = ColumnDataSource(df3_subset)
-df4_tab_source = ColumnDataSource(df4_subset)
-
-cols1 = load_dataset_columns(0)
-cols2 = load_dataset_columns(1)
-cols3 = load_dataset_columns(2)
-cols4 = load_dataset_columns(3)
-
-all_cols = [cols1, cols2, cols3, cols4]
-
-# Create figure
-data_tab_columns = [TableColumn(field=col, title=col, width=150) for col in (mandatory_columns+cols1[:7])]
-data_tab_table = DataTable(source = df1_tab_source, columns = data_tab_columns, width = 380, height = 200, autosize_mode = "none")
-
-data_select = Select(title="Select Features:", value = 'Molecular Properties', options=data_opts, width = 197)
-
-data_initialization_end = datetime.now()                                    # ----------- TIMER CODE
-elapsed_time = data_initialization_end - total_data_section_timer_start     # ----------- TIMER CODE
-print(f"Entire Data Section Runtime: {elapsed_time.total_seconds():.2f} seconds")       # ----------- TIMER CODE
+data_opts = ["Molecular Properties", "Morgan Fingerprint", "ECFP2", "Path Fingerprint"]
 
 
-# Update columns to display
-def update_cols(display_columns, table_source):
-    all_columns = mandatory_columns + display_columns
-    data_tab_table.source = table_source
-    data_tab_table.columns = [TableColumn(field=col, title=col, width=150) for col in all_columns]
+def table_columns(preview):
+    return [TableColumn(field=name, title=name, width=150) for name in preview.columns]
+
+
+preview = table_preview(0)
+data_tab_table = DataTable(source=ColumnDataSource(preview), columns=table_columns(preview),
+                           width=380, height=200, autosize_mode="none")
+data_select = Select(title="Select Features:", value=data_opts[0], options=data_opts, width=197)
+
 
 def update_table(attr, old, new):
-    if data_select.value == 'Molecular Properties':
-        cols_to_display = cols1[:7]
-        table_source = df1_tab_source
-    elif data_select.value == 'Morgan Fingerprint':
-        cols_to_display = cols2[:7]
-        table_source = df2_tab_source
-    elif data_select.value == 'ECFP2':
-        cols_to_display = cols3[:7]
-        table_source = df3_tab_source
-    elif data_select.value == 'Path Fingerprint':
-        cols_to_display = cols4[:7]
-        table_source = df4_tab_source
-    update_cols(display_columns=cols_to_display, table_source=table_source)
-    save_config_message.text = 'Configuration not saved'
+    preview = table_preview(data_opts.index(new))
+    data_tab_table.source.data = ColumnDataSource.from_df(preview)
+    data_tab_table.columns = table_columns(preview)
+    save_config_message.text = "Configuration not saved"
     save_config_message.styles = not_updated
 
 # table on change
@@ -1053,26 +985,6 @@ histogram.ygrid.grid_line_color = "gray"
 histogram.ygrid.grid_line_dash = [6, 4]
 
 # Create a Select widget for choosing histogram column
-hist_options = ['Class',
-                'MolWt',
-                'HeavyAtomCount',
-                'NumAliphaticCarbocycles',
-                'NumAliphaticHeterocycles',
-                'NumAliphaticRings',
-                'NumAromaticCarbocycles',
-                'NumAromaticHeterocycles',
-                'NumAromaticRings',
-                'NumHAcceptors',
-                'NumHDonors',
-                'NumHeteroatoms',
-                'NumRotatableBonds',
-                'NumSaturatedCarbocycles',
-                'NumSaturatedHeterocycles',
-                'NumSaturatedRings',
-                'RingCount',
-                'LabuteASA',
-                'MolLogP'
-                ]
 hist_x_select = Select(title="X Axis:", value=default_hist_column, options=hist_options)
 
 # Callback function for Select widget
@@ -1131,19 +1043,7 @@ hist_x_select.on_change('value', update_hist)
 # --------------- LEARNING CURVE --------------- # 
 ##################################################
 
-sizes = np.linspace(.01, 1.0, 15)
-train_scores = []
-val_scores = []
-learning_curve_source = ColumnDataSource()
-
-def set_lc_source():
-    global learning_curve_source
-    learning_curve_source.data=dict(
-        train_size=sizes,
-        train_score=train_scores,
-        val_score=val_scores
-    )
-set_lc_source()
+learning_curve_source = ColumnDataSource(dict(train_size=[], train_score=[], val_score=[]))
 
 learning_curve = figure(
     title='Learning Curve with Custom Split', 
@@ -1180,22 +1080,15 @@ my_alg = 'Decision Tree'
 # Create select button
 alg_select = Select(title="Select ML Algorithm:", value="Decision Tree", options=["Decision Tree", "K-Nearest Neighbor", "Logistic Regression"], width=250)
 
-# define to be default: decision tree
-hyperparam_list = [2, "random"]
-
-def print_vals():
-    global my_alg, model, hyperparam_list
-    print("hp", hyperparam_list)
-    print("model", model)
-    if my_alg == 'Decision Tree':
-        print("depth", model.max_depth)
-        print("splitter", model.splitter)
-    elif my_alg == 'K-Nearest Neighbor':
-        print("n_neighbors", model.n_neighbors)
-        print("weights", model.weights)
-    elif my_alg == 'Logistic Regression':
-        print("C", model.C)
-        print("solver", model.solver)
+def new_classifier(name, primary, secondary):
+    if name == "Decision Tree":
+        from sklearn.tree import DecisionTreeClassifier
+        return DecisionTreeClassifier(max_depth=primary, splitter=secondary)
+    if name == "K-Nearest Neighbor":
+        from sklearn.neighbors import KNeighborsClassifier
+        return KNeighborsClassifier(n_neighbors=primary, weights=secondary)
+    from sklearn.linear_model import LogisticRegression
+    return LogisticRegression(C=primary, solver=secondary)
 
 # hyperparameter tuning widgets, default to decision tree
 hp_slider = Slider(
@@ -1220,9 +1113,6 @@ hp_toggle = Checkbox(
 #hp_toggle.margin = (24, 10, 5, 10)
 
 def set_hyperparameter_widgets():
-    global model
-    global my_alg
-    global hyperparam_list
     if my_alg == 'Decision Tree':
         #hyperparameters are 
         # splitter strategy (splitter, best vs. random, select)
@@ -1248,8 +1138,6 @@ def set_hyperparameter_widgets():
             options = ["random", "best"]
         )
 
-        model.max_depth = hp_slider.value
-        model.splitter = hp_select.value
     elif my_alg == 'K-Nearest Neighbor':
         #hyperparameters are 
         # K (n_neighbors, int slider)
@@ -1271,8 +1159,6 @@ def set_hyperparameter_widgets():
             options = ["uniform", "distance"]
         )
 
-        model.n_neighbors = hp_slider.value
-        model.weights = hp_select.value
     elif my_alg == 'Logistic Regression':
         #hyperparameters are 
         # solver (lbfgs, liblinear, newton-cg, newton-cholesky, sag, saga) 
@@ -1295,32 +1181,14 @@ def set_hyperparameter_widgets():
             options = ['lbfgs', 'liblinear','saga']  #'newton-cg' took a long time to run
         )
 
-        model.C = hp_slider.value
-        model.solver = hp_select.value
 
-
-# list of the models to use
-np.random.seed(123)
-# model_list = [DecisionTreeClassifier(), KNeighborsClassifier(), SVC()]
-# model = model_list[0]
 model_list = []
-model = DecisionTreeClassifier()
 set_hyperparameter_widgets()
 
-def update_algorithm(attr, old, new):
-    global my_alg, model
-    my_alg = new
 
-    # Assigning model based on selected ML algorithm, using default hyperparameters
-    if my_alg == "Decision Tree":
-        # model = model_list[0]
-        model = DecisionTreeClassifier()
-    elif my_alg == "K-Nearest Neighbor":
-        # model = model_list[1]
-        model = KNeighborsClassifier()
-    else:
-        # model = model_list[2]
-        model = LogisticRegression()
+def update_algorithm(attr, old, new):
+    global my_alg
+    my_alg = new
     set_hyperparameter_widgets()
     train_status_message.text = 'Not running'
     train_status_message.styles = not_updated
@@ -1338,13 +1206,14 @@ def run_ML():
     start_training(tuned=False)
 
 def split_data(train_percentage, val_percentage, test_percentage, data_index):
+    from sklearn.model_selection import train_test_split
+
     global X_train, X_val, X_test, y_train, y_val, y_test
+
     random_state = np.random.RandomState(123)
 
     temp_df = load_dataset(data_index)
-    temp_cols = all_cols[data_index]    
-
-    X = temp_df[temp_cols]
+    X = temp_df.iloc[:, 3:]
     y = df['Class']
 
     X_train, X_temp, y_train, y_temp = train_test_split(
@@ -1362,8 +1231,10 @@ def split_data(train_percentage, val_percentage, test_percentage, data_index):
     )
 
 def compute_training_result(model_to_fit, algorithm_name, x_train, y_train, x_val, y_val):
-    result_train_scores = [0]
-    result_val_scores = [0]
+    from sklearn.metrics import accuracy_score
+
+    result_train_scores = []
+    result_val_scores = []
 
     if hasattr(model_to_fit, 'random_state') and model_to_fit.random_state is None:
         model_to_fit.set_params(random_state=123)
@@ -1390,22 +1261,16 @@ def compute_training_result(model_to_fit, algorithm_name, x_train, y_train, x_va
         result_train_scores.append(train_score)
         result_val_scores.append(val_score)
 
-    return model_to_fit, result_train_scores, result_val_scores
+    return model_to_fit, training_sizes, result_train_scores, result_val_scores
 
 
 def apply_training_result(result, tuned=False):
-    global model, training_in_progress
-    fitted_model, result_train_scores, result_val_scores = result
-    model = fitted_model
-    train_scores[:] = result_train_scores
-    val_scores[:] = result_val_scores
-
+    global training_in_progress
+    model, sizes, train_scores, val_scores = result
+    learning_curve_source.data = dict(train_size=sizes, train_score=train_scores, val_score=val_scores)
     val_accuracy.append(round(val_scores[-1], 3))
-
-    set_lc_source()
-    # set_learning_curve()
-    save_model()
     model_list.append(model)
+    save_model(model)
 
     for opt in test_save_select.options:
         if '*' in opt:
@@ -1450,6 +1315,8 @@ def set_training_controls_disabled(disabled):
         tune_button,
     ]:
         control.disabled = disabled
+    if not disabled and my_alg == "Decision Tree":
+        hp_slider.disabled = hp_toggle.active
 
 
 def start_training(tuned=False):
@@ -1459,19 +1326,16 @@ def start_training(tuned=False):
 
     training_in_progress = True
     set_training_controls_disabled(True)
-    model_to_fit = copy.deepcopy(model)
     algorithm_name = my_alg
+    primary = None if algorithm_name == "Decision Tree" and hp_toggle.active else hp_slider.value
+    secondary = hp_select.value
+    split = X_train, y_train, X_val, y_val
     document = curdoc()
 
     def worker():
         try:
             result = compute_training_result(
-                model_to_fit,
-                algorithm_name,
-                X_train,
-                y_train,
-                X_val,
-                y_val,
+                new_classifier(algorithm_name, primary, secondary), algorithm_name, *split,
             )
             document.add_next_tick_callback(
                 lambda result=result: apply_training_result(result, tuned=tuned)
@@ -1483,22 +1347,6 @@ def start_training(tuned=False):
 
     threading.Thread(target=worker, daemon=True).start()
 
-
-def train_validate_model():
-    result = compute_training_result(
-        model,
-        my_alg,
-        X_train,
-        y_train,
-        X_val,
-        y_val,
-    )
-    apply_training_result(result)
-
-    # test_save_select.value = test_save_select.options[-1]
-    # predict_select.value = predict_select.options[-1]
-    # print(test_save_select.value)
-    # print(predict_select.value)
 
 def load_ML():
     if training_in_progress:
@@ -1524,13 +1372,6 @@ def load_ML():
 # Attach callback to the run button
 train_button.on_click(load_ML)
 
-def set_learning_curve():
-    set_lc_source()
-    curve1.data_source = learning_curve_source
-    curve2.data_source = learning_curve_source
-    curve3.data_source = learning_curve_source
-    curve4.data_source = learning_curve_source
-
 ##################################################################
 # --------------- HYPERPARAMETER TUNING + BUTTON --------------- #
 ##################################################################
@@ -1549,55 +1390,20 @@ def run_tuned_config():
 
 
 # setting widget callbacks
-def hp_slider_callback(attr, old, new):
-    if hp_slider.disabled == True:
-        return
-
-    global my_alg
-    hyperparam_list[0] = new
-
-    if my_alg == 'Decision Tree':
-        if hp_slider.disabled == True:
-            hyperparam_list[0] = None
-            return
-        model.max_depth = new
-    elif my_alg == 'K-Nearest Neighbor':
-        model.n_neighbors = new
-    elif my_alg == 'Logistic Regression':
-        model.C = new
+def hp_changed(attr, old, new):
     tune_status_message.text = "Not running"
     tune_status_message.styles = not_updated
-
     update_color()
 
-def hp_select_callback(attr, old, new):
-    global my_alg
-    hyperparam_list[1] = new
-    if my_alg == 'Decision Tree':
-        model.splitter = new
-    elif my_alg == 'K-Nearest Neighbor':
-        model.weights = new
-    elif my_alg == 'Logistic Regression':
-        model.solver = new
-    tune_status_message.text = "Not running"
-    tune_status_message.styles = not_updated
-
-    update_color()
 
 def hp_toggle_callback(attr, old, new):
-    if my_alg == 'Decision Tree':
-        if new == True:
-            hp_slider.update(disabled = True, show_value = False)
-            model.max_depth = None
-            hyperparam_list[0] = None
-        elif new == False:
-            hp_slider.update(disabled = False, bar_color = '#e6e6e6', show_value = True)
-            model.max_depth = hp_slider.value
-            hyperparam_list[0] = hp_slider.value
+    if my_alg == "Decision Tree":
+        hp_slider.update(disabled=new, show_value=not new)
+        hp_changed(attr, old, new)
 
 
-hp_slider.on_change('value', hp_slider_callback)
-hp_select.on_change('value', hp_select_callback)
+hp_slider.on_change("value", hp_changed)
+hp_select.on_change("value", hp_changed)
 hp_toggle.on_change('active', hp_toggle_callback)
 
 
@@ -1668,8 +1474,7 @@ old_high_score = [-1, -1, 0]
 # Create a DataTable
 saved_data_table = DataTable(source=save_source, columns=saved_columns, width=333, height=200, index_position=None, autosize_mode = "none")
 
-def save_model():
-    global hyperparam_list
+def save_model(model):
     global new_save_number
     global new_train_val_test_split
     global new_saved_data_choice
@@ -1720,14 +1525,15 @@ def save_model():
     new_saved_data_choice = user_data
 
     if my_alg == 'Decision Tree':
-        new_saved_algorithm = 'DT'
-    elif my_alg == 'K-Nearest Neighbor':
-        new_saved_algorithm = 'KNN'
-    elif my_alg == 'Logistic Regression':
-        new_saved_algorithm = 'LR'
+        new_saved_algorithm = "DT"
+        params = [model.max_depth, model.splitter]
+    elif my_alg == "K-Nearest Neighbor":
+        new_saved_algorithm = "KNN"
+        params = [model.n_neighbors, model.weights]
     else:
-        new_saved_algorithm = my_alg
-    new_saved_hyperparams = str(hyperparam_list) # convert back to list for usage when loading a saved profile
+        new_saved_algorithm = "LR"
+        params = [model.C, model.solver]
+    new_saved_hyperparams = str(params)
 
     add_row()
 
@@ -1973,6 +1779,8 @@ pr_curve.add_layout(pr_legend)
 
 
 def calc_pr_curve(save_num):
+    from sklearn.metrics import precision_recall_curve
+
     np.random.seed(123)
 
     if save_num == '':
@@ -2086,6 +1894,8 @@ def set_test_vals(save_index):
 
 # Testing model, and updating confusion matrix and table
 def train_test_model():
+    from sklearn.metrics import accuracy_score, confusion_matrix
+
     global new_true_pos
     global new_false_pos
     global new_false_neg
@@ -2840,8 +2650,3 @@ tabs = Tabs(tabs = [
                 ])
 
 curdoc().add_root(tabs)
-
-
-end_time = datetime.now()                                                 # --------- timer code
-elapsed_time = end_time - start_time                                      # --------- timer code
-print(f"Entire File Runtime: {elapsed_time.total_seconds():.2f} seconds") # --------- timer code
