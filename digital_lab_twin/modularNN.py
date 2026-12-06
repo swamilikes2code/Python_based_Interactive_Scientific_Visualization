@@ -1,19 +1,17 @@
 # imports
 import numpy as np
 import pandas as pd
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from sklearn.model_selection import train_test_split
-from sklearn import preprocessing
-import joblib
-import pathlib as path
+from threading import Lock
+from functools import lru_cache
+import json
+from pathlib import Path
 import copy
 import math
 
 #dataSplitter takes in the data and the split params and returns the split data
 #XTrainTime, XValTime, and XTestTime are the time columns for each respective set
 def dataSplitter(X, Y, trainSplit):
+    from sklearn.model_selection import train_test_split
     #presume trainsplit is between .1 and .7
     #val split and test split should be equal to the other, and half of the remaining percentage
     valSplit = testSplit = (1-trainSplit)/2
@@ -29,6 +27,7 @@ def dataSplitter(X, Y, trainSplit):
 #scaleData takes in the data and returns the scaled data
 def scaleData(X_train, X_val, X_test, Y_train, Y_val, Y_test):
     #scale the data
+    from sklearn import preprocessing
     stScalerX = preprocessing.StandardScaler().fit(X_train)
     stScalerY = preprocessing.StandardScaler().fit(Y_train)
     X_train_scaled = stScalerX.transform(X_train)
@@ -42,6 +41,7 @@ def scaleData(X_train, X_val, X_test, Y_train, Y_val, Y_test):
 #tensors takes in the scaled data and returns the tensors
 def tensors(X_train_scaled, X_val_scaled, X_test_scaled, Y_train_scaled, Y_val_scaled, Y_test_scaled):
     #convert to tensors
+    import torch
     X_train_tensor = torch.tensor(X_train_scaled, dtype=torch.float32)
     X_val_tensor = torch.tensor(X_val_scaled, dtype=torch.float32)
     X_test_tensor = torch.tensor(X_test_scaled, dtype=torch.float32)
@@ -52,6 +52,7 @@ def tensors(X_train_scaled, X_val_scaled, X_test_scaled, Y_train_scaled, Y_val_s
 
 #modelCreator takes in the model params and returns the model
 def modelCreator(initNeuronNum, loss, optimizer, learnRate):
+    from torch import nn, optim
     #create the model
     model = nn.Sequential(
         nn.Linear(6, initNeuronNum), 
@@ -73,7 +74,8 @@ def modelCreator(initNeuronNum, loss, optimizer, learnRate):
 
 #trainModel takes in the model, loss function, optimizer, training params, and data and returns the trained model, training loss, and validation loss
 def trainModel(model, lossFunction, optimizer, epochs, batchSize, X_train_tensor, X_val_tensor, Y_train_tensor, Y_val_tensor):
-    batch_start = torch.arange(0, len(X_train_tensor), batchSize)
+    import torch
+    batch_start = range(0, len(X_train_tensor), batchSize)
     
     # Hold the best model
     best_mse = np.inf   # init to infinity
@@ -147,6 +149,7 @@ def plot_predictions(train_data,
   """
   Plots training data, test data and compares predictions.
   """
+  import torch
   import matplotlib.pyplot as plt
 
   plt.figure(figsize=(10, 7)) #create the base of our figure, figsize feeds in width/height in inches
@@ -172,7 +175,16 @@ def plot_predictions(train_data,
 
 #saveModel saves both model and the scalers
 def saveModel(model, scalerX, scalerY):
+    import joblib
+    import torch
     torch.save(model, 'models/model.pt')
+    scaling = {
+        key: {"columns": list(scaler.feature_names_in_) if hasattr(scaler, "feature_names_in_") else [],
+              "mean": scaler.mean_.tolist(), "scale": scaler.scale_.tolist()}
+        for key, scaler in (("inputs", scalerX), ("outputs", scalerY))
+    }
+    Path("models/scaling.json").write_text(json.dumps(scaling, indent=2) + "\n")
+    pretrained_runtime.cache_clear()
     joblib.dump(scalerX, 'models/StScalerX.pkl')
     joblib.dump(scalerY, 'models/StScalerY.pkl')
 
@@ -216,25 +228,38 @@ def trainAndSaveModel(X, Y, trainSplit, initNeuronNum, loss, optimizer, learnRat
 #testPredictions takes in the model, test data, loss function, and test labels and returns the predictions as well as test loss and RMSE
 def testPredictions(model, X_test_tensor, lossFunction, Y_test_tensor):
     #test the model
+    import torch
     model.eval()
-    y_pred = model(X_test_tensor)
-    #if possible, move the predictions to the CPU
-    if torch.cuda.is_available():
-        y_pred = y_pred.cpu()
-    #calculate test loss
-    mse = lossFunction(y_pred, Y_test_tensor)
-    mse = float(mse)
+    with torch.inference_mode():
+        y_pred = model(X_test_tensor)
+        mse = float(lossFunction(y_pred, Y_test_tensor))
     #calculate test RMSE
     rmse = math.sqrt(mse)
     #create parity dataframe
-    y_pred = y_pred.detach().numpy()
+    y_pred = y_pred.detach().cpu().numpy()
     y_pred = pd.DataFrame(y_pred)
     y_pred.columns = ['Biomass_Predicted', 'Nitrate_Predicted', 'Lutein_Predicted']
     #add the actual values to the dataframe
-    y_pred['Biomass_Actual'] = Y_test_tensor[:,0]
-    y_pred['Nitrate_Actual'] = Y_test_tensor[:,1]
-    y_pred['Lutein_Actual'] = Y_test_tensor[:,2]
+    y_pred['Biomass_Actual'] = Y_test_tensor[:,0].cpu().numpy()
+    y_pred['Nitrate_Actual'] = Y_test_tensor[:,1].cpu().numpy()
+    y_pred['Lutein_Actual'] = Y_test_tensor[:,2].cpu().numpy()
 
     return y_pred, mse, rmse
 
 
+
+# PyTorch's allow-list context is process-wide. Serialize checkpoint reads.
+_checkpoint_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def pretrained_runtime(model_dir):
+    import torch
+
+    layers = [torch.nn.Sequential, torch.nn.Linear, torch.nn.LeakyReLU, set]
+    with _checkpoint_lock, torch.serialization.safe_globals(layers):
+        model = torch.load(model_dir / "model.pt", map_location="cpu", weights_only=True)
+    # The JSON stores the means and standard deviations of the bundled scalers.
+    scaling = json.loads((model_dir / "scaling.json").read_text())
+    return (model.eval(), np.array(scaling["inputs"]["mean"]), np.array(scaling["inputs"]["scale"]),
+            np.array(scaling["outputs"]["mean"]), np.array(scaling["outputs"]["scale"]))

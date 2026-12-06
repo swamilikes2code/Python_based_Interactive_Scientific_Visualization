@@ -1,40 +1,23 @@
 
 #needed for this to work: working directory should have a models folder with mmscalerX.pkl and mmscalerY.pkl and model.pt, and an outputs folder
 # imports, put these at the very top of everything
-import copy
-import importlib
+from functools import partial
+from pathlib import Path
+import modularNN as mnn
 import numpy as np
 import pandas as pd
-import pandas
-import os
 from bokeh.plotting import figure, curdoc
 from bokeh.layouts import row, column
-from bokeh.io import curdoc
 from bokeh.layouts import layout, Spacer
 from bokeh.models.dom import HTML
-import datetime
 from bokeh.models import ColumnDataSource, HoverTool, Slider, CustomJS, TabPanel, Tabs, Div, Paragraph, Button, Select, RadioButtonGroup, NumericInput, DataTable, StringFormatter, TableColumn, TextInput, HelpButton, Tooltip, NumberFormatter
-import warnings
 import random
-import time
 import threading
-from os.path import dirname, join
-warnings.filterwarnings("ignore", category=UserWarning, message="X does not have valid feature names, but StandardScaler was fitted with feature names")
 #Instrutions Tab Section_____________________________________________________________________________________________________________________
 #Intro Text sectionSection ---------------------------------------------------------------------------------------------------------------------
 #This is the intro text section, it is a div, which is a bokeh object that allows you to write html and css in python
 #headers are made with <h1> </h1> tags, and paragraphs are made with <p> </p> tags, headers are automatically bolded
-#prefix holder so any file calls are relative to the current directory
-prefix = 'digital_lab_twin/'
-#boolean for if on master or not--false will keep things presuming you are running from dlt folder, otherwise append prefix
-master = True
-# master = False
-#when running, ask user if they are running from master or not
-"""master = input("Are you running from master? (y/n): ")
-if master == 'y':z
-    master = True
-else:
-    master = False"""
+MODULE_DIR = Path(__file__).resolve().parent
 
 # ------- STATUS MESSAGES --------
 not_updated = {'color': 'red', 'font-size': '14px'}
@@ -141,50 +124,13 @@ biomass_con.on_change('value', optimize_status_message_callback)
 
 #pytorch Preloop  section ---------------------------------------------------------------------------------------------------------------------
 #initial run so bokeh plot is not empty
-modelLocation = 'models/model.pt'
-if master:
-    modelLocation = prefix + modelLocation
-#scalers
-stScalerXLocation = 'models/stScalerX.pkl'
-stScalerYLocation = 'models/stScalerY.pkl'
-if master:
-    stScalerXLocation = prefix + stScalerXLocation
-    stScalerYLocation = prefix + stScalerYLocation
-torch = None
-mnn = None
-model = None
-stScalerX = None
-stScalerY = None
-
-
-def ensure_prediction_runtime():
-    global torch, model, stScalerX, stScalerY
-    if torch is None:
-        torch = importlib.import_module('torch')
-    if model is None:
-        model = torch.load(modelLocation)
-        model.eval()
-    if stScalerX is None or stScalerY is None:
-        joblib = importlib.import_module('joblib')
-        stScalerX = joblib.load(stScalerXLocation)
-        stScalerY = joblib.load(stScalerYLocation)
-
-
-def ensure_training_runtime():
-    global torch, mnn
-    if torch is None:
-        torch = importlib.import_module('torch')
-    if mnn is None:
-        mnn = importlib.import_module('modularNN')
-
-
-#function takes in initial conditions and runs the model
-#overwrites XDF with the predicted values
-#updates bokeh plot with new values
-#call when run button is hit
-def predLoop(C_X, C_N, C_L, F_in, C_N_in, I0):
+def predLoop(C_X, C_N, C_L, F_in, C_N_in, I0, runtime=None):
     """Run the autoregressive model without per-step Pandas allocations."""
-    ensure_prediction_runtime()
+    import torch
+    model, x_mean, x_scale, y_mean, y_scale = runtime or mnn.pretrained_runtime(MODULE_DIR / "models")
+    # Match the float32 precision of the model output during inverse scaling.
+    y_scale = y_scale.astype(np.float32)
+    y_mean = y_mean.astype(np.float32)
     num_steps = 200
     times = np.linspace(0, 150, num_steps)
     states = np.empty((num_steps, 6), dtype=float)
@@ -198,11 +144,13 @@ def predLoop(C_X, C_N, C_L, F_in, C_N_in, I0):
     # the trained model and numerical workflow unchanged.
     with torch.inference_mode():
         for i in range(num_steps - 1):
-            current_scaled = stScalerX.transform(states[i:i + 1])
+            current_scaled = (states[i:i + 1] - x_mean) / x_scale
             prediction_scaled = model(
                 torch.as_tensor(current_scaled, dtype=torch.float32)
             ).cpu().numpy()
-            states[i + 1, :3] = stScalerY.inverse_transform(prediction_scaled)[0]
+            prediction_scaled *= y_scale
+            prediction_scaled += y_mean
+            states[i + 1, :3] = prediction_scaled[0]
 
     return pd.DataFrame({
         'C_X': states[:, 0],
@@ -214,26 +162,7 @@ def predLoop(C_X, C_N, C_L, F_in, C_N_in, I0):
         'Time': times,
     })
 
-# predLoop(biomass_con.value, nitrate_con.value, 0, inlet_flow.value, inlet_concentration.value, light_intensity.value)
-#testing with default values
-#predLoop(C_X_init, C_N_init, C_L_init, F_in_init, C_N_in_init, I0_init)
-
-
-
-
-#Data Generation Section ---------------------------------------------------------------------------------------------------------------------
-
-data = "outputs/prediction.csv"
-if master:
-    data = prefix + data
-datas = pandas.read_csv(data)
-source = ColumnDataSource(datas)
-#initial Data  for reset section ---------------------------------------------------------------------------------------------------------------------
-initial_csv1 = "outputs/prediction.csv"
-if master:
-    initial_csv1 = prefix + initial_csv1
-initial_data = pandas.read_csv(initial_csv1)
-initial_source = ColumnDataSource(initial_data)
+source = ColumnDataSource(pd.read_csv(MODULE_DIR / "outputs/prediction.csv"))
 
 #Plotting Function Section ---------------------------------------------------------------------------------------------------------------------
 p = figure(title = "Change in concentrations over time in a photobioreactor", x_axis_label = "Time(hours)", y_axis_label = "concentration", width=400, height=370)
@@ -333,61 +262,20 @@ reset_button.on_click(load_rest_button_callback)
 
 
 
-def export_data():
-    # Get the data from the ColumnDataSource
-    data = source.data
-    day = data['Time']#data for time
-    biomass = data['C_X']#data for biomass
-    nitrate = data['C_N']#data for nitrate
-    lutine = data['C_L']#data for lutine
-
-
-    # Create a dictionary to hold the data
-    export_data = {'Time': day, 'Biomass': biomass, 'Nitrate': nitrate, 'Lutein': lutine}
-
-     # Generate a unique filename using current date and time
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    filename = f"exported_data_{timestamp}.csv"
-
-        # Get the path to the user's downloads folder
-    downloads_folder = os.path.expanduser("~/Downloads")
-
-    # Create the file path
-    file_path = os.path.join(downloads_folder, filename)
-
-    # Export the data as a CSV file to the downloads folder
-    with open(file_path, 'w') as f:
-        f.write('Time,Biomass,Nitrate,Lutein\n')
-        for i in range(len(day)):
-            f.write(f'{day[i]},{biomass[i]},{nitrate[i]},{lutine[i]}\n')
-
-
-
-
-
-export_button = Button(label="Export Data", button_type="success",  height = 60, width = 300)
-export_callback_attached = False
-
+export_button = Button(label="Export Data", button_type="success", height=60, width=300)
+export_button.js_on_click(CustomJS(args=dict(source=source),
+                                  code=(MODULE_DIR / "download.js").read_text()))
 
 #Run Button******************************************************************************************************************************
 run_button = Button(label = "Run", button_type = "primary", height = 60, width = 300)
 prediction_running = False
 
 def runbutton_function(datas):
-    global export_callback_attached, prediction_running
+    global prediction_running
     datas['modified_C_L'] = datas['C_L'] * 1000
     # Existing renderers already reference this source; replacing its data is
     # substantially cheaper than rebuilding the plot and hover tools.
     source.data = ColumnDataSource.from_df(datas)
-    if not export_callback_attached:
-        export_button.js_on_event(
-            "button_click",
-            CustomJS(
-                args=dict(source=source),
-                code=open(join(dirname(__file__), "download.js")).read(),
-            ),
-        )
-        export_callback_attached = True
     run_button_status_message.text = 'Configuration Ran'
     run_button_status_message.styles = updated
     prediction_running = False
@@ -564,181 +452,27 @@ reset_button_edit_tab.on_click(load_reset_button_edit_tab_function)
     
 #Model Loop section for edit tab_____________________________________________________________________________________________________________________
 
-#the below code is designed to drag and drop into the bokeh visualization
-#static section should run once on launch, dynamic section should run on each change
-### Static (run once)
-csvPath = 'STEMVisualsSynthData.csv'
-if master:
-    csvPath = prefix + csvPath
-rawData = pd.read_csv(csvPath, header=0)
-#remove unneeded column
-rawData.drop('Index_within_Experiment', axis = 1, inplace = True)
-#X is inputs--the three Concentrations, F_in, I0 (light intensity), and c_N_in (6)
-X = rawData[['Time', 'C_X', 'C_N', 'C_L', 'F_in', 'C_N_in', 'I0']].copy()
-Y = X.copy(deep=True)
-#drop unnecessary rows in Y
-Y.drop('F_in', axis = 1, inplace = True)
-Y.drop('C_N_in', axis = 1, inplace = True)
-Y.drop('I0', axis = 1, inplace = True)
-Y.drop('Time', axis = 1, inplace = True)
-#Y vals should be X concentrations one timestep ahead, so remove the first index
-Y.drop(index=0, inplace=True)
-#To keep the two consistent, remove the last index of X
-X.drop(index=19999, inplace=True)
-#set device
-#device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-device = 'cpu'
-lossCSVPath = 'models/losses.csv'
-if master:
-    lossCSVPath = prefix + lossCSVPath
-lossCSV = pd.read_csv(lossCSVPath, header=0)
+def model_loop(settings):
+    columns = ["Time", "C_X", "C_N", "C_L", "F_in", "C_N_in", "I0"]
+    data = pd.read_csv(MODULE_DIR / "STEMVisualsSynthData.csv", usecols=columns)
+    # Pair each sample with the next time step in the same experiment.
+    following = data["Time"].shift(-1) > data["Time"]
+    outputs = ["C_X", "C_N", "C_L"]
+    X = data.loc[following, columns]
+    Y = data[outputs].shift(-1).loc[following]
+    model, _, _, _, losses, scaler_x, scaler_y, parity, mse, rmse = mnn.trainAndSaveModel(
+        X, Y, settings["TrainSplit"], settings["Neurons"], loss_options.index(settings["LossFn"]),
+        optimizer_options.index(settings["Optimizer"]), settings["LearnRate"],
+        settings["Epochs"], settings["BatchSize"], "cpu",
+    )
+    start = random.choice(data.index[data["Time"] == 0])
+    actual = data.iloc[start:start + 200]
+    trajectory = predLoop(*actual.iloc[0][columns[1:]], runtime=(model, scaler_x.mean_, scaler_x.scale_,
+                                                               scaler_y.mean_, scaler_y.scale_))
+    for field in outputs:
+        trajectory[field + "_actual"] = actual[field].to_numpy()
+    return losses, parity, mse, rmse, trajectory
 
-def model_loop(lR = learning_rate,  lFn = loss_Fn, opt = optimizer, tr = train,  n = neurons, e = epochs, b = batch_Size, X = X, Y = Y, device = device, optimizer_options = optimizer_options, loss_options = loss_options): #ts = test, vs = val_split,
-  ensure_training_runtime()
-  #create a timer for whole model loop
-  modelStart = time.perf_counter()  
-  #user defined parameters: current values can serve as a default
-  #splits - expects 3 floats that add to 1
-  trainSplit = tr.value
-  #valSplit = vs.value
-  #testSplit = ts.value
-  #model params
-  initNeuronNum = n.value #number of neurons in the first layer, 7 < int < 100
-  loss = loss_options.index(lFn.value) #0 = MSE, 1 = MAE
-  optimizer = optimizer_options.index(opt.value ) #0 = Adam, 1 = SGD
-  learnRate = lR.value #0.0001 < float < 0.01
-  #training params
-  epochs = e.value #0 < int < 200
-  batchSize = b.value #0 < int < 200
-    
-  ### Dynamic (run on each change)
-  #test the all-in-one function
-  ## model, Y_test_tensor, testPreds, XTestTime, lossDF, stScalerX, stScalerY, testPreds, mse, rmse= mnn.trainAndSaveModel(X, Y, trainSplit,  initNeuronNum, loss, optimizer, learnRate, epochs, batchSize, device) #valSplit, testSplit,
-  #split the data
-  X_train, X_val, X_test, Y_train, Y_val, Y_test, XTrainTime, XValTime, XTestTime = mnn.dataSplitter(X, Y, trainSplit)
-  #scale the data
-  stScalerX, stScalerY, X_train_scaled, X_val_scaled, X_test_scaled, Y_train_scaled, Y_val_scaled, Y_test_scaled= mnn.scaleData(X_train, X_val, X_test, Y_train, Y_val, Y_test)
-  #tensorize the data
-  X_train_tensor, X_val_tensor, X_test_tensor, Y_train_tensor, Y_val_tensor, Y_test_tensor = mnn.tensors(X_train_scaled, X_val_scaled, X_test_scaled, Y_train_scaled, Y_val_scaled, Y_test_scaled)
-  #if possible, move the tensors to the GPU
-  X_train_tensor = X_train_tensor.to(device)
-  X_val_tensor = X_val_tensor.to(device)
-  X_test_tensor = X_test_tensor.to(device)
-  Y_train_tensor = Y_train_tensor.to(device)
-  Y_val_tensor = Y_val_tensor.to(device)
-  Y_test_tensor = Y_test_tensor.to(device)
-
-  #create the model
-  model, lossFunction, optimizer = mnn.modelCreator(initNeuronNum, loss, optimizer, learnRate)
-  #if possible, move the model to the GPU
-  model = model.to(device)
-  #train the model
-  #model, trainLoss, valLoss = trainModel(model, lossFunction, optimizer, epochs, batchSize, X_train_tensor, X_val_tensor, Y_train_tensor, Y_val_tensor)
-  batch_start = torch.arange(0, len(X_train_tensor), batchSize)
-    
-# Hold the best model
-  best_mse = np.inf   # init to infinity
-  best_weights = None
-  trainLoss = []
-  valLoss = []
-  # starting the training, want to add a timer to see how long it takes (print only to console)
-  timeStart = time.perf_counter()
-  # training loop
-  for epoch in range(epochs):
-        model.train()
-        for start in batch_start:
-            # take a batch
-            X_batch = X_train_tensor[start:start+batchSize]
-            y_batch = Y_train_tensor[start:start+batchSize]
-            # forward pass
-            y_pred = model(X_batch)
-            loss = lossFunction(y_pred, y_batch)
-            # backward pass
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            # update weights
-            optimizer.step()
-        # evaluate accuracy at end of each epoch
-        model.eval()
-        with torch.no_grad():
-            y_pred = model(X_train_tensor)
-            mse = float(lossFunction(y_pred, Y_train_tensor))
-            trainLoss.append(mse)
-            if mse < best_mse:
-                best_mse = mse
-                best_weights = copy.deepcopy(model.state_dict())
-
-            # validation loss
-            y_pred = model(X_val_tensor)
-            mse = float(lossFunction(y_pred, Y_val_tensor))
-            valLoss.append(mse)
-    
-    # restore model and return best accuracy
-  model.load_state_dict(best_weights)
-  #time end
-  timeEnd = time.perf_counter()
-  #total time for training
-  totalTime = timeEnd - timeStart
-  print(f"Total time for training: {totalTime:0.4f} seconds")
-  lossDF = mnn.saveLosses(trainLoss, valLoss)
-  #saveModel(model, stScalerX, stScalerY)
-  testPreds, mse, rmse = mnn.testPredictions(model, X_test_tensor, lossFunction, Y_test_tensor) #3 columns, 1 for each output (biomass/nitrate/lutein)
-  #read in the losses
-  lossCSV = lossDF
-  #save testPreds to a csv
-  #testPreds.to_csv('models/testPreds.csv', index=False) 
-  #pick an experiment number (between zero and 100)
-  experimentNum = random.randint(0, 100)
-  #experimentnum times 200 will give the starting index, then add 199 to get the ending index
-  start = experimentNum * 200
-  end = start + 199
-  #get the experiment data
-  experimentDataX = X.iloc[start:end]
-  experimentDataY = Y.iloc[start:end]
-  #the first row of experimentDataX is the initial conditions, isolate them for use in predLoop
-  initialConditions = experimentDataX.iloc[0]
-  XTimes = np.linspace(0, 150, 200)
-  XDF = pd.DataFrame(XTimes, columns=['Time'])
-  #generate empty columns
-  XDF['C_X'] = np.zeros(200)
-  XDF['C_N'] = np.zeros(200)
-  XDF['C_L'] = np.zeros(200)
-  XDF['F_in'] = np.zeros(200)
-  XDF['C_N_in'] = np.zeros(200)
-  XDF['I0'] = np.zeros(200)
-  XTimes = XDF.pop('Time') #popped for plotting
-  #set initial conditions by referencing initialConditions
-  C_X_init = initialConditions[1]
-  C_N_init = initialConditions[2]
-  C_L_init = initialConditions[3]
-  F_in_init = initialConditions[4]
-  C_N_in_init = initialConditions[5]
-  I0_init = initialConditions[6]
-  #call predLoop
-  XDF = predLoop(C_X_init, C_N_init, C_L_init, F_in_init, C_N_in_init, I0_init)
-  #add the experiment data to the XDF
-  #remove the last row of XDF, it goes into the next experiment
-  XDF.drop(index=199, inplace=True)
-  XDF['C_X_actual'] = experimentDataY['C_X'].to_numpy()
-  XDF['C_N_actual'] = experimentDataY['C_N'].to_numpy()
-  XDF['C_L_actual'] = experimentDataY['C_L'].to_numpy()
-
-  #export XDF to csv (for initial run)
-  #XDF.to_csv('outputs/expPredVsDataset.csv', index=False)
-  #model end timer
-  modelEnd = time.perf_counter()
-  #total time for model
-  modelTime = modelEnd - modelStart
-  print(f"Total time for model: {modelTime:0.4f} seconds")
-  #show model time without training
-  print(f"Total time for model without training: {modelTime - totalTime:0.4f} seconds")
-  return lossDF, testPreds, mse, rmse, XDF
-
-    
-# #Loss Graph Data section ---------------------------------------------------------------------------------------------------------------------
-# loss_data = "models/losses.csv"
-# loss_datas = pandas.read_csv(loss_data)
-# loss_source = ColumnDataSource(loss_datas)
 #Loss Graph section ---------------------------------------------------------------------------------------------------------------------
 p2 = figure(title = "Loss Graph (Training)", x_axis_label = "Epochs", y_axis_label = "Loss (percentage)", width=400, height=370)
 
@@ -747,10 +481,10 @@ def loss_graph(loss_data, p2): # function to plot the loss graph
     p2.renderers = [] #removes previous lines
     p2.tools = [] #removes previous hover tools    
     #if loss data is not a string, then it is a dataframe
-    if type(loss_data) != str:
+    if isinstance(loss_data, pd.DataFrame):
         loss_datas = loss_data
     else:
-        loss_datas = pandas.read_csv(loss_data)
+        loss_datas = pd.read_csv(loss_data)
         loss_datas['index'] = loss_datas.index
     loss_source = ColumnDataSource(loss_datas)
     # Example of updating CL value
@@ -766,9 +500,7 @@ def loss_graph(loss_data, p2): # function to plot the loss graph
     # Add the lines to the plot
     
     
-lossInitPath = 'models/losses.csv'
-if master:
-    lossInitPath = prefix + lossInitPath
+lossInitPath = MODULE_DIR / "models/losses.csv"
 loss_graph(lossInitPath, p2)
 
 #Parity Plot section ---------------------------------------------------------------------------------------------------------------------
@@ -778,10 +510,10 @@ def parity_plot(parity_data, p3): # function to plot the parity graph
     p3.renderers = [] #removes previous lines
     p3.tools = [] #removes previous hover tools    
     #if parity data is not a string, then it is a dataframe
-    if type(parity_data) != str:
+    if isinstance(parity_data, pd.DataFrame):
         parity_datas = parity_data
     else:
-        parity_datas = pandas.read_csv(parity_data)
+        parity_datas = pd.read_csv(parity_data)
         parity_datas['index'] = parity_datas.index
     parity_source = ColumnDataSource(parity_datas)
     # Example of updating CL value
@@ -797,26 +529,6 @@ def parity_plot(parity_data, p3): # function to plot the parity graph
     p3.add_tools(HoverTool(renderers = [lutien], tooltips=[  ('Name', 'Lutein'), ('Lutein Actual:', '@Lutein_Actual'), ('Lutein Predicted:', '@Lutein_Predicted') ],) )
     
     # Add the lines to the plot
-parityDataPath = 'models/testPreds.csv'   
-if master:
-    parityDataPath = prefix + parityDataPath
-parity_plot(parityDataPath, p3)
-p3.legend.click_policy="hide"
-# display legend in top left corner (default is top right corner)
-p3.legend.location = "top_left"
-
-# change appearance of legend text
-p3.legend.label_text_font = "times"
-p3.legend.label_text_font_style = "italic"
-p3.legend.label_text_color = "navy"
-
-# change border and background of legend
-p3.legend.border_line_width = 3
-p3.legend.border_line_color = "black"
-p3.legend.border_line_alpha = 0.8
-p3.legend.background_fill_color = "white"
-p3.legend.background_fill_alpha = 0.5
-
 #Predictions vs Actual Plot section ---------------------------------------------------------------------------------------------------------------------
 p4 = figure(title = "Prediction vs Actual Plot", x_axis_label = "Time", y_axis_label = "Concentration", width=400, height=370)
 def versus_plot(vs_data, p4): # function to plot the parity graph
@@ -824,10 +536,10 @@ def versus_plot(vs_data, p4): # function to plot the parity graph
     p4.renderers = [] #removes previous lines
     p4.tools = [] #removes previous hover tools    
     #if parity data is not a string, then it is a dataframe
-    if type(vs_data) != str:
+    if isinstance(vs_data, pd.DataFrame):
         vs_datas = vs_data
     else:
-        vs_datas = pandas.read_csv(vs_data)
+        vs_datas = pd.read_csv(vs_data)
         vs_datas['index'] = vs_datas.index
     vs_source = ColumnDataSource(vs_datas)
     # Example of updating CL value
@@ -858,26 +570,18 @@ def versus_plot(vs_data, p4): # function to plot the parity graph
     p4.add_tools(HoverTool(renderers = [lutien_predicted], tooltips=[  ('Name', 'Lutein'), ('Time:', '@Time'), ('Concentration:', '@C_L') ],) )
     
     # Add the lines to the plot
-expPredsCSVPath = 'outputs/expPredVsDataset.csv'
-if master:
-    expPredsCSVPath = prefix + expPredsCSVPath    
-versus_plot(expPredsCSVPath, p4)
-p4.legend.click_policy="hide"
-# display legend in top left corner (default is top right corner)
-p4.legend.location = "top_left"
-
-# change appearance of legend text
-p4.legend.label_text_font = "times"
-p4.legend.label_text_font_style = "italic"
-p4.legend.label_text_color = "navy"
-
-# change border and background of legend
-p4.legend.border_line_width = 3
-p4.legend.border_line_color = "black"
-p4.legend.border_line_alpha = 0.8
-p4.legend.background_fill_color = "white"
-p4.legend.background_fill_alpha = 0.3
-
+def show_evaluation(parity, trajectory):
+    for plot in (p3, p4):
+        for legend in plot.legend:
+            legend.items = []
+    parity_plot(parity, p3)
+    versus_plot(trajectory, p4)
+    for plot, alpha in ((p3, 0.5), (p4, 0.3)):
+        plot.legend.update(click_policy="hide", location="top_left", label_text_font="times",
+                           label_text_font_style="italic", label_text_color="navy",
+                           border_line_width=3, border_line_color="black", border_line_alpha=0.8,
+                           background_fill_color="white", background_fill_alpha=alpha)
+    tab2.child = evaluate
 
 
 #Run Button******************************************************************************************************************************
@@ -885,83 +589,54 @@ p4.legend.background_fill_alpha = 0.3
 
 run_button_edit_tab = Button(label = "Run", button_type = "primary", height = 60, width = 300)
 
-def first_clicked(p2 = p2):
-    p2.renderers = []
-    # run_button_edit_tab.label = "Running..."
-    # run_button_edit_tab.button_type = "danger"
+history_fields = ["LearnRate", "LossFn", "Optimizer", "TrainSplit", "Neurons", "Epochs",
+                  "BatchSize", "LowestLoss", "EpochofLowestLoss"]
+charts = ColumnDataSource({field: [] for field in history_fields})
+
+
+def finish_training(settings, result=None, error=None):
+    run_button_edit_tab.disabled = False
+    reset_button_edit_tab.disabled = False
+    if error:
+        run_button_edit_tab_status_message.text = f"Training failed: {error}"
+        run_button_edit_tab_status_message.styles = not_updated
+        return
+    losses, parity, mse, rmse, trajectory = result
+    loss_graph(losses, p2)
+    show_evaluation(parity, trajectory)
+    settings["LowestLoss"] = losses["valLoss"].min()
+    settings["EpochofLowestLoss"] = int(losses["valLoss"].idxmin())
+    lowest_mse_validation.value = str(settings["LowestLoss"])
+    epoch_of_lowest_loss.value = str(settings["EpochofLowestLoss"])
+    mean_squared_error.value = str(mse)
+    root_mean_squared_error.value = str(rmse)
+    charts.stream({key: [value] for key, value in settings.items()})
     run_button_edit_tab_status_message.text = "Configuration Ran"
     run_button_edit_tab_status_message.styles = updated
 
-def load_first_clicked():
-    run_button_edit_tab_status_message.text = "Running..."
-    run_button_edit_tab_status_message.styles = loading
-    first_clicked(p2 = p2)
-    
-run_button_edit_tab.on_click(load_first_clicked)
 
-
-#create dataframe to hold past runs, columns are LearnRate, lossFn, Optimizer, TrainSplit, Neurons, Epochs, BatchSize, LowestLoss, EpochofLowestLoss
-pastRuns =  pd.DataFrame(columns=['LearnRate', 'lossFn', 'Optimizer', 'TrainSplit', 'Neurons', 'Epochs', 'BatchSize', 'LowestLoss', 'EpochofLowestLoss'])
-charts = ColumnDataSource(pastRuns)
-
-def edit_run_button_function(lR = learning_rate,  lFn = loss_Fn, opt = optimizer, tr = train, n = neurons, e = epochs, b = batch_Size, X = X, Y = Y, device = device, optimizer_options = optimizer_options, loss_options = loss_options, p2 = p2, p3 = p3, mean = mean_squared_error, root_mean = root_mean_squared_error, p4 = p4, minValLoss = lowest_mse_validation, minValLossIndex = epoch_of_lowest_loss, charts = charts): #ts = test, vs = val_split,
-    #Idea: have two functions and the inputs can be( lossDF, testPreds, mse, rmse, XDF ) insted of (lR = learning_rate,  lFn = loss_Fn, opt = optimizer, tr = train, n = neurons, e = epochs, b = batch_Size, X = X, Y = Y, device = device, optimizer_options = optimizer_options, loss_options = loss_options, p2 = p2, p3 = p3, mean = mean_squared_error, root_mean = root_mean_squared_error, p4 = p4)
-    #could also clear the graphs here before the actual graph functions
-    #p2.renderers = []
-    #run_button_edit_tab.disabled = True
-    #function start timer
-    functionStart = time.perf_counter()
-    run_button_edit_tab.label = "Run"
-    run_button_edit_tab.button_type = "primary"
-    learning_rate = lR
-    loss = lFn
-    optimizer = opt
-    train = tr
-    #test = ts
-    #val_split = vs
-    neurons = n
-    epochs = e
-    batch_Size = b
-    lossDF, testPreds, mse, rmse, XDF = model_loop(learning_rate, loss, optimizer, train,  neurons, epochs, batch_Size, X, Y, device, optimizer_options, loss_options) #test, val_split,
-    #generating data from model loop
-    loss_graph(lossDF, p2)
-    #get min valLoss from lossDF, index is it's epoch num
-    minValLoss.value = str(lossDF['valLoss'].min())
-    #get the index of the min valLoss
-    minValLossIndex.value = str(lossDF['valLoss'].idxmin())
-    #TODO: show these things on 1st tab
-    #parity graph
-    parity_plot(testPreds, p3)
-    mean.value = str(mse)
-    root_mean.value = str(rmse)
-    versus_plot(XDF, p4)
-    #create array for this run
-    thisRun = np.array([learning_rate.value, loss.value, optimizer.value, train.value, neurons.value, epochs.value, batch_Size.value, minValLoss.value, minValLossIndex.value])
-    #append this run to pastRuns
-    pastRuns.loc[len(pastRuns)] = thisRun
-    print(pastRuns)
-    #access the most recent row of pastRuns and stream it to charts
-    charts.stream(pastRuns.iloc[-1:])
-    #run_button_edit_tab.disabled = False
-    #function end timer
-    functionEnd = time.perf_counter()
-    #total time for function
-    functionTime = functionEnd - functionStart
-    print(f"Total time for function: {functionTime:0.4f} seconds")
-    run_button_edit_tab_status_message.text = "Configuration Ran"
-    run_button_edit_tab_status_message.styles = updated
-    #TODO: use XDF to plot the actual vs predicted values
-    #'Time' on X axis, then two lines per output (actual and predicted) on Y axis
-    #C_X, C_N, C_L are model outputs, C_X_actual, C_N_actual, C_L_actual are actual values
-
-
-    
 def load_edit_run_button_function():
+    if run_button_edit_tab.disabled:
+        return
+    settings = dict(LearnRate=learning_rate.value, LossFn=loss_Fn.value, Optimizer=optimizer.value,
+                    TrainSplit=train.value, Neurons=neurons.value, Epochs=epochs.value,
+                    BatchSize=batch_Size.value)
+    document = curdoc()
+    run_button_edit_tab.disabled = reset_button_edit_tab.disabled = True
     run_button_edit_tab_status_message.text = "Running..."
     run_button_edit_tab_status_message.styles = loading
-    edit_run_button_function(lR = learning_rate,  lFn = loss_Fn, opt = optimizer, tr = train, n = neurons, e = epochs, b = batch_Size, X = X, Y = Y, device = device, optimizer_options = optimizer_options, loss_options = loss_options, p2 = p2, p3 = p3, mean = mean_squared_error, root_mean = root_mean_squared_error, p4 = p4, minValLoss = lowest_mse_validation, minValLossIndex = epoch_of_lowest_loss, charts = charts)
 
-    
+    def worker():
+        try:
+            result = model_loop(settings)
+        except Exception as error:
+            document.add_next_tick_callback(partial(finish_training, settings, error=str(error)))
+        else:
+            document.add_next_tick_callback(partial(finish_training, settings, result=result))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 run_button_edit_tab.on_click(load_edit_run_button_function)
 
 #Fonts Slection******************************************************************************************************************************
@@ -1002,7 +677,7 @@ sizeAccess.on_change('value', font_size_callback)
 #make pandas data frame for the chart
 
 # Define the columns for the DataTable
-columns = [TableColumn(field=column_name, title=column_name, width=80) for column_name in pastRuns.columns]
+columns = [TableColumn(field=column_name, title=column_name, width=80) for column_name in history_fields]
 
 # Create the DataTable
 chart_table = DataTable(source=charts, columns=columns, width=390, height=200, autosize_mode = "none")
@@ -1030,8 +705,8 @@ evaluate = row(left_page_spacer, column(top_page_spacer, row(p4,p3, means)))
 choose = row (fontAccess, sizeAccess)
 test = column(choose, intro)
 tab1 = TabPanel(child=bs, title="Train")
-tab3 = TabPanel(child= row(left_page_spacer, column(top_page_spacer, row(p,column(reset_button, slides, export_button, run_button, run_button_edit_tab_status_message)))), title="Optimize")
-tab2 = TabPanel(child = evaluate, title = "Evaluate")
+tab3 = TabPanel(child= row(left_page_spacer, column(top_page_spacer, row(p,column(reset_button, slides, export_button, run_button, run_button_status_message)))), title="Optimize")
+tab2 = TabPanel(child=Spacer(), title="Evaluate")
 # tab4 = TabPanel(child = test, title = "Instruction")
 
 #TODO: add evaluate tab, parity plot, synth line versus model line and mse/rmse displayed here
@@ -1039,6 +714,14 @@ tab2 = TabPanel(child = evaluate, title = "Evaluate")
 
   
 all_tabs = Tabs(tabs=[tab1,tab2,tab3])
+
+
+def load_evaluation_tab(attr, old, new):
+    if all_tabs.tabs[new] is tab2 and tab2.child is not evaluate:
+        show_evaluation(MODULE_DIR / "models/testPreds.csv", MODULE_DIR / "outputs/expPredVsDataset.csv")
+
+
+all_tabs.on_change("active", load_evaluation_tab)
 # show(all_tabs)
 
 #Making the layout to show all of the information and the code ---------------------------------------------------------------------------------------------------------------------
