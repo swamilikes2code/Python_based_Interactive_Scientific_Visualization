@@ -73,7 +73,12 @@ def R_co2(T, c_co2, q):
     
 """
 LoverR = 2.5/20 # Straight from the paper - shallow bed, so L << R
-def deriv1(t, y, params):
+def make_rhs(params):
+    """Build the ODE right-hand side for fixed parameters.
+
+    Everything that depends only on the inputs (bed geometry and the repeated
+    constants) is computed once per solve instead of once per RHS call.
+    """
     V, T_in, c_co2_0, episl_r, volumetric_flow, Tw = params
 
     ###############   -----  Parameters depend on Inputs  -----  ###############
@@ -85,28 +90,39 @@ def deriv1(t, y, params):
     deltZ = L / 5.0  # 5 boxes in total
     a_s = 150 #Straight from the paper
     theta = (1 - episl_r) * ps * Cp_s + episl_r * pg * Cp_g
-    
+
     # ------------------ Repetitive Terms in Equastions  -------------- #
     temperature_constant = ((v0  * pg* Cp_g) / (theta * deltZ))
-    temperature_constant2 = (1 - episl_r) * ps * deltH_co2 /theta 
+    temperature_constant2 = (1 - episl_r) * ps * deltH_co2 /theta
     temperature_constant3 = a_s * h /theta
     concentration_constant = v0 / (episl_r * deltZ)
-    concentration_constant2 = (1 - episl_r) * ps/episl_r 
-    
-    # ------------------ Set up the Differential Equastions -------------- #
-    derivatives = []
-    upstream_T, upstream_co2 = T_in, c_co2_0
-    for T, co2, q in y.reshape(5, 3):
-        rate = R_co2(T, co2, q)
-        derivatives.extend((
-            -temperature_constant * T + temperature_constant * upstream_T
-            + temperature_constant2 * rate + temperature_constant3 * (Tw - T),
-            -concentration_constant * co2 + concentration_constant * upstream_co2
-            - rate * concentration_constant2,
-            rate,
-        ))
-        upstream_T, upstream_co2 = T, co2
-    return derivatives
+    concentration_constant2 = (1 - episl_r) * ps/episl_r
+
+    _R_co2 = R_co2
+
+    def rhs(t, y):
+        # ------------------ Set up the Differential Equastions -------------- #
+        derivatives = []
+        extend = derivatives.extend
+        upstream_T, upstream_co2 = T_in, c_co2_0
+        for i in range(0, 15, 3):
+            T, co2, q = y[i], y[i + 1], y[i + 2]
+            rate = _R_co2(T, co2, q)
+            extend((
+                temperature_constant * (upstream_T - T)
+                + temperature_constant2 * rate + temperature_constant3 * (Tw - T),
+                concentration_constant * (upstream_co2 - co2)
+                - rate * concentration_constant2,
+                rate,
+            ))
+            upstream_T, upstream_co2 = T, co2
+        return derivatives
+
+    return rhs
+
+
+def deriv1(t, y, params):
+    return make_rhs(params)(t, y)
 
 # ------------------ User generated - Slider initial value -------------- #
 V = .003  # volume
@@ -131,7 +147,7 @@ Tw_temp_desorption = 363.15
 
 
 def solve_profiles(times, initial, params, inlet_q, atol):
-    solution = solve_ivp(deriv1, (times[0], times[-1]), initial, args=(params,),
+    solution = solve_ivp(make_rhs(params), (times[0], times[-1]), initial,
                          t_eval=times, method="BDF", rtol=1e-5, atol=atol)
     if not solution.success:
         raise RuntimeError(solution.message)
