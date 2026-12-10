@@ -50,6 +50,51 @@ def tensors(X_train_scaled, X_val_scaled, X_test_scaled, Y_train_scaled, Y_val_s
     Y_test_tensor = torch.tensor(Y_test_scaled, dtype=torch.float32)
     return X_train_tensor, X_val_tensor, X_test_tensor, Y_train_tensor, Y_val_tensor, Y_test_tensor
 
+class _FlatAdam:
+    """Adam over one contiguous parameter/gradient buffer.
+
+    Same update rule as torch.optim.Adam (defaults: betas=(0.9, 0.999), eps=1e-8,
+    no weight decay) but each step is a handful of fused tensor ops instead of a
+    per-parameter Python loop, which dominates the cost for these tiny networks.
+    Buffers are built lazily so a later model.to(device) is respected.
+    """
+    def __init__(self, params, lr, betas=(0.9, 0.999), eps=1e-8):
+        self.params = list(params)
+        self.lr, self.betas, self.eps = lr, betas, eps
+        self._flat = None
+        self._steps = 0
+
+    def _bind(self):
+        import torch
+        ps = self.params
+        flat = torch.cat([p.detach().reshape(-1) for p in ps])
+        grad = torch.zeros_like(flat)
+        i = 0
+        for p in ps:
+            n = p.numel()
+            p.data = flat[i:i + n].view_as(p)
+            p.grad = grad[i:i + n].view_as(p)
+            i += n
+        self._flat, self._grad = flat, grad
+        self._avg, self._avg_sq = torch.zeros_like(flat), torch.zeros_like(flat)
+
+    def zero_grad(self, set_to_none=True):
+        if self._flat is None:
+            self._bind()
+        self._grad.zero_()
+
+    def step(self):
+        if self._flat is None:
+            self._bind()
+        self._steps += 1
+        b1, b2 = self.betas
+        g, avg, avg_sq = self._grad, self._avg, self._avg_sq
+        avg.lerp_(g, 1 - b1)
+        avg_sq.mul_(b2).addcmul_(g, g, value=1 - b2)
+        denom = (avg_sq.sqrt() / math.sqrt(1 - b2 ** self._steps)).add_(self.eps)
+        self._flat.addcdiv_(avg, denom, value=-self.lr / (1 - b1 ** self._steps))
+
+
 #modelCreator takes in the model params and returns the model
 def modelCreator(initNeuronNum, loss, optimizer, learnRate):
     from torch import nn, optim
@@ -67,7 +112,7 @@ def modelCreator(initNeuronNum, loss, optimizer, learnRate):
         lossFunction = nn.L1Loss()
     #define the optimizer
     if optimizer == 0:
-        optimizer = optim.Adam(model.parameters(), lr=learnRate)
+        optimizer = _FlatAdam(model.parameters(), learnRate)
     elif optimizer == 1:
         optimizer = optim.SGD(model.parameters(), lr=learnRate)
     return model, lossFunction, optimizer
@@ -106,7 +151,7 @@ def trainModel(model, lossFunction, optimizer, epochs, batchSize, X_train_tensor
             trainLoss.append(mse)
             if mse < best_mse:
                 best_mse = mse
-                best_weights = copy.deepcopy(model.state_dict())
+                best_weights = {k: v.clone() for k, v in model.state_dict().items()}
 
             # validation loss
             y_pred = model(X_val_tensor)
