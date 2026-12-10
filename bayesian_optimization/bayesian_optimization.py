@@ -1,5 +1,7 @@
+import math
 import numpy as np
 import threading
+from collections import OrderedDict
 from functools import partial
 
 from bokeh.plotting import figure, curdoc
@@ -73,17 +75,20 @@ PREDICTED_TOLERANCE_THRESHOLD = 0.5
 X_CANDIDATES = 10
 
 
-def pbr(t, C, F_in, C_N_in, I0):
-    C_X, C_N, C_L = C
+def _pbr_rhs(t, C, F_in, C_N_in, I0):
+    # Same equations as pbr(), on plain Python floats (math.exp) instead of NumPy
+    # scalars: avoids per-call array/ufunc overhead inside the ODE solver loop.
+    C_X, C_N, C_L = C.tolist() if isinstance(C, np.ndarray) else C
 
     C_X = max(C_X, 1e-12)
     C_N = max(C_N, 1e-12)
     C_L = max(C_L, 1e-12)
 
-    I = 2 * I0 * (np.exp(-(TAU * 0.01 * 1000 * C_X)))
+    I = 2 * I0 * math.exp(-(TAU * 0.01 * 1000 * C_X))
 
-    Iscaling_u = I / (I + K_S + I ** 2 / K_I)
-    Iscaling_k = I / (I + K_SL + I ** 2 / K_IL)
+    I2 = I * I
+    Iscaling_u = I / (I + K_S + I2 / K_I)
+    Iscaling_k = I / (I + K_SL + I2 / K_IL)
 
     u0 = U_M * Iscaling_u
     dCxdt = u0 * C_N * C_X / (C_N + K_N) - U_D * C_X
@@ -94,7 +99,11 @@ def pbr(t, C, F_in, C_N_in, I0):
 
     dCldt = k0 * C_N * C_X / (C_N + K_NL) - K_D * C_L * C_X
 
-    return np.array([dCxdt, dCndt, dCldt])
+    return [dCxdt, dCndt, dCldt]
+
+
+def pbr(t, C, F_in, C_N_in, I0):
+    return np.array(_pbr_rhs(t, C, F_in, C_N_in, I0))
 
 
 def calculate_biomass_cost(C_x0):
@@ -151,19 +160,48 @@ def calculate_lutein_yield(C_x_final_g_per_L, C_L_final_mg_per_L):
     return yield_percent
 
 
-def _evaluate_lutein_model_objective(params):
+_SOLVE_CACHE = OrderedDict()
+_SOLVE_CACHE_MAX = 256
+_SOLVE_NPTS = 300
+
+
+def _solve_pbr(params):
+    """Integrate the PBR ODEs once per (params, TIME_HOURS) and reuse the result.
+
+    RK45 chooses its steps independently of t_eval, so the value at TIME_HOURS is
+    identical whether it is read from a 1-point or a 300-point t_eval; the objective
+    and the final simulation therefore share a single solve.
+    """
     from scipy.integrate import solve_ivp
 
-    global TIME_HOURS
-
     C_x0, C_N0, F_in, C_N_in, I0 = params
+    key = (float(C_x0), float(C_N0), float(F_in), float(C_N_in), float(I0), TIME_HOURS)
+    hit = _SOLVE_CACHE.get(key)
+    if hit is not None:
+        _SOLVE_CACHE.move_to_end(key)
+        return hit
 
     initial_conditions = [C_x0, C_N0, 0.0]
+    if not all(np.isfinite(val) for val in initial_conditions):
+        raise ValueError(f"Non-finite initial conditions provided for simulation: {initial_conditions}")
 
-    sol = solve_ivp(pbr, [0, TIME_HOURS], initial_conditions, t_eval=[TIME_HOURS], method="RK45", args=(F_in, C_N_in, I0))
+    sol = solve_ivp(_pbr_rhs, [0, TIME_HOURS], initial_conditions,
+                    t_eval=np.linspace(0, TIME_HOURS, _SOLVE_NPTS), method="RK45",
+                    args=(F_in, C_N_in, I0))
+    result = (sol.t, sol.y)
+    _SOLVE_CACHE[key] = result
+    if len(_SOLVE_CACHE) > _SOLVE_CACHE_MAX:
+        _SOLVE_CACHE.popitem(last=False)
+    return result
 
-    final_lutein_mg_per_L = sol.y[2, -1]
-    final_biomass_g_per_L = sol.y[0, -1]
+
+def _evaluate_lutein_model_objective(params):
+    global TIME_HOURS
+
+    _, y = _solve_pbr(params)
+
+    final_lutein_mg_per_L = y[2, -1]
+    final_biomass_g_per_L = y[0, -1]
 
     if not np.isfinite(final_lutein_mg_per_L) or final_lutein_mg_per_L <= 1e-9:
         return 1e12
@@ -181,39 +219,16 @@ def _evaluate_lutein_model_objective(params):
 
 
 def run_final_simulation(params_to_simulate):
-    from scipy.integrate import solve_ivp
-
     global TIME_HOURS
 
-    C_x0, C_N0, F_in, C_N_in, I0 = params_to_simulate
+    t, y = _solve_pbr(params_to_simulate)
 
-    initial_conditions = [C_x0, C_N0, 0.0]
-
-    if not all(np.isfinite(val) for val in initial_conditions):
-        raise ValueError(f"Non-finite initial conditions provided for simulation: {initial_conditions}")
-
-    sim_data = {}
-    try:
-        sol = solve_ivp(pbr, [0, TIME_HOURS], initial_conditions, t_eval=np.linspace(0, TIME_HOURS, 300), method="RK45", args=(F_in, C_N_in, I0))
-
-        sim_data = {
-            "time": sol.t,
-            "C_X": np.maximum(0, sol.y[0]),
-            "C_N": np.maximum(0, sol.y[1]),
-            "C_L": np.maximum(0, sol.y[2])
-        }
-    except Exception as e:
-        print(f"Simulation error: {e}")
-        t_eval = np.linspace(0, TIME_HOURS, 300)
-        sim_data = {
-            "time": t_eval,
-            "C_X": [np.nan] * len(t_eval),
-            "C_N": [np.nan] * len(t_eval),
-            "C_L": [np.nan] * len(t_eval)
-        }
-        raise e
-
-    return sim_data
+    return {
+        "time": t.copy(),
+        "C_X": np.maximum(0, y[0]),
+        "C_N": np.maximum(0, y[1]),
+        "C_L": np.maximum(0, y[2])
+    }
 
 doc = curdoc()
 doc.title = "Lutein Production Optimizer"
@@ -568,6 +583,16 @@ def _ensure_optimizer_is_ready():
     return True
 
 
+def _predict_mean_internal(model, space, points):
+    """Surrogate mean (internal objective) for many points in one batched call."""
+    X_transformed = space.transform(points)
+    if hasattr(model, 'predict') and 'return_std' in model.predict.__code__.co_varnames:
+        return np.asarray(model.predict(X_transformed)).ravel()
+    # Tree ensembles: one batched predict per tree, then the mean over trees per point.
+    per_tree = np.array([tree.predict(X_transformed) for tree in model.estimators_])
+    return np.mean(np.ascontiguousarray(per_tree.T), axis=1)
+
+
 def suggest_next_experiment():
     global previewed_point, predicted_optimal_value_for_previewed_point, best_observed_point, best_observed_value, converged, optimization_stagnation_count, current_restarts_count
 
@@ -612,17 +637,9 @@ def suggest_next_experiment():
                     if best_observed_point is not None and best_observed_value > -float('inf') and optimizer.models:
                         model = optimizer.models[-1]
                         
-                        scored_candidates = []
-                        for candidate_p in candidate_points:
-                            X_transformed = optimizer.space.transform([candidate_p])
-                            if hasattr(model, 'predict') and 'return_std' in model.predict.__code__.co_varnames:
-                                predicted_mean_internal_for_candidate = model.predict(X_transformed)[0]
-                            else:
-                                predictions = np.array([tree.predict(X_transformed)[0] for tree in model.estimators_])
-                                predicted_mean_internal_for_candidate = np.mean(predictions)
-                            
-                            predicted_value = -predicted_mean_internal_for_candidate
-                            scored_candidates.append((predicted_value, candidate_p))
+                        candidate_means = _predict_mean_internal(model, optimizer.space, candidate_points)
+                        scored_candidates = [(-mean_internal, candidate_p)
+                                             for mean_internal, candidate_p in zip(candidate_means, candidate_points)]
                         
                         scored_candidates.sort(key=lambda x: x[0], reverse=True)
 
@@ -644,15 +661,9 @@ def suggest_next_experiment():
                             model = optimizer.models[-1]
                             best_of_optimizer_candidates_val = -float('inf')
                             best_of_optimizer_candidates_point = None
-                            for candidate_p in candidate_points:
-                                X_transformed = optimizer.space.transform([candidate_p])
-                                if hasattr(model, 'predict') and 'return_std' in model.predict.__code__.co_varnames:
-                                    predicted_mean_internal_for_candidate = model.predict(X_transformed)[0]
-                                else:
-                                    predictions = np.array([tree.predict(X_transformed)[0] for tree in model.estimators_])
-                                    predicted_mean_internal_for_candidate = np.mean(predictions)
-                                
-                                current_predicted_value = -predicted_mean_internal_for_candidate
+                            candidate_means = _predict_mean_internal(model, optimizer.space, candidate_points)
+                            for candidate_p, mean_internal in zip(candidate_points, candidate_means):
+                                current_predicted_value = -mean_internal
                                 if current_predicted_value > best_of_optimizer_candidates_val:
                                     best_of_optimizer_candidates_val = current_predicted_value
                                     best_of_optimizer_candidates_point = candidate_p
@@ -1176,3 +1187,17 @@ doc.add_root(layout)
 
 set_optimization_mode()
 set_ui_state()
+
+
+def _warm_imports():
+    # Pre-import the heavy libraries off the UI thread so the first button click is not slowed by them.
+    try:
+        from scipy.integrate import solve_ivp  # noqa: F401
+        from skopt import Optimizer  # noqa: F401
+        from skopt.space import Real  # noqa: F401
+        from skopt.sampler import Lhs, Sobol  # noqa: F401
+    except Exception:
+        pass
+
+
+threading.Thread(target=_warm_imports, daemon=True).start()
