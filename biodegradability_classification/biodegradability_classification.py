@@ -7,7 +7,6 @@ import base64
 import importlib
 import threading
 from math import nan
-from functools import lru_cache
 
 from bokeh.io import curdoc
 from bokeh.layouts import column, row, Spacer, layout
@@ -728,8 +727,9 @@ def update_color():
 # df is original csv, holds fingerprint list and 167 cols of fingerprint bits
 # df_display > df_subset > df_dict are for displaying table
 
-data_prefix = os.path.join(os.path.dirname(__file__), "data")
-dataset_paths = tuple(os.path.join(data_prefix, f"option_{index}.csv") for index in range(1, 5))
+# Datasets live in biodeg_data so that every session shares one copy.
+from biodeg_data import (DATASET_PATHS as dataset_paths, load_dataset, table_preview,
+                         dataset_fingerprints, lookup_iupac_name)
 mandatory_columns = ["Substance Name", "SMILES", "Class"]
 hist_options = ['Class',
                 'MolWt',
@@ -751,17 +751,6 @@ hist_options = ['Class',
                 'LabuteASA',
                 'MolLogP'
                 ]
-
-
-@lru_cache(maxsize=4)
-def load_dataset(data_index):
-    return pd.read_csv(dataset_paths[data_index], na_filter=False, low_memory=False, memory_map=True)
-
-
-@lru_cache(maxsize=4)
-def table_preview(data_index):
-    preview = pd.read_csv(dataset_paths[data_index], nrows=15, usecols=range(10), na_filter=False)
-    return preview.round(3) if data_index == 0 else preview
 
 
 # The initial view uses only the compound metadata and histogram columns.
@@ -1670,7 +1659,7 @@ confus_d = {'T_range': ['Positive', 'Positive',
 
 confus_df = pd.DataFrame(data = confus_d)
 confus_source = ColumnDataSource(confus_df)
-bubble = figure(x_range = confus_df['T_range'].unique(), y_range = confus_df['Subject'].unique(), 
+bubble = figure(x_range = confus_df['T_range'].unique().tolist(), y_range = confus_df['Subject'].unique().tolist(), 
                 title = 'Confusion Matrix', width = 343, height = 330, tools='', toolbar_location = None)
 
 # color_mapper = LinearColorMapper(palette = Viridis256, low = confus_df['count'].min(), high = confus_df['count'].max())
@@ -2091,24 +2080,6 @@ def molecule_to_descriptors(mol):
     y_pred = p_model.predict(X_pred)
     return y_pred
 
-@lru_cache(maxsize=1)
-def dataset_molecules():
-    ensure_chemistry_runtime()
-    return tuple(Chem.MolFromSmiles(smiles) for smiles in df['SMILES'])
-
-
-@lru_cache(maxsize=3)
-def dataset_fingerprints(kind):
-    molecules = dataset_molecules()
-    if kind == 'morgan':
-        return tuple(mfpg.GetFingerprint(mol) for mol in molecules)
-    if kind == 'ecfp':
-        return tuple(ecfpg.GetFingerprint(mol) for mol in molecules)
-    if kind == 'path':
-        return tuple(Chem.RDKFingerprint(mol, maxPath=2) for mol in molecules)
-    raise ValueError(f"Unknown fingerprint kind: {kind}")
-
-
 # from 2016 rdkit ugm github
 def molecule_to_morgan(mol):
     ensure_chemistry_runtime()
@@ -2163,11 +2134,6 @@ def store_acc(fp, model_fp):
     # print(similarity)
     # print(p_accuracy)
 
-
-@lru_cache(maxsize=128)
-def lookup_iupac_name(smiles):
-    ensure_chemistry_runtime()
-    return pubchempy.get_compounds(smiles, namespace='smiles')[0].iupac_name
 
 def predict_biodegrad():
     if predict_select.value == '':
