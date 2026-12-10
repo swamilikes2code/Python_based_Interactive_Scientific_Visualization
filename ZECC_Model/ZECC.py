@@ -2,7 +2,7 @@ from pathlib import Path
 from bokeh.io import curdoc
 import ast
 from bokeh.layouts import row, column, Spacer
-from bokeh.models import ColumnDataSource, Slider, Select, Paragraph, TableColumn, DataTable, Button, TabPanel, Tabs, LinearAxis, Range1d, HoverTool
+from bokeh.models import ColumnDataSource, Slider, Select, Paragraph, TableColumn, DataTable, Button, TabPanel, Tabs, LinearAxis, Range1d, HoverTool, Div
 from bokeh.plotting import figure
 import numpy as np
 import pandas as pd 
@@ -33,6 +33,13 @@ yearly_temps_df = pd.read_csv(DATA_DIR / "Yearly_Temps.csv", index_col=0)
 yearly_rh_df = pd.read_csv(DATA_DIR / "Yearly_RH.csv", index_col=0)
 daily_temps_df = pd.read_csv(DATA_DIR / "Hourly_Temps.csv", index_col=0)
 daily_rh = pd.read_csv(DATA_DIR / "ZECC_Daily_rh.csv", index_col=0)
+
+def _row_cache(df): #label -> float row array, so the callbacks do not repeat slow pandas .loc lookups
+    return dict(zip(df.index, df.to_numpy(dtype=float)))
+yearly_temps_rows = _row_cache(yearly_temps_df)
+yearly_rh_rows = _row_cache(yearly_rh_df)
+daily_temps_rows = _row_cache(daily_temps_df)
+daily_rh_rows = _row_cache(daily_rh)
 
 
 TOOLS = "reset,save,box_zoom" #tools for the graphs
@@ -82,20 +89,16 @@ def calc_HC (temps, dims, conductivity, desired_temp): #function to calculate th
     Area=2*(dims[0]*dims[2])+ 2*(dims[1]*dims[2])
     Tcold=desired_temp
     d=dims[3]
-    new_list=[]
-    for i in temps:
-        new_list.append(24*30*(k*Area)*(i-Tcold)/d)
-    return new_list
+    if d==0: raise ZeroDivisionError("float division by zero") #keep the same error plain-float division gave (array division would silently give inf)
+    return (24*30*(k*Area)*(np.asarray(temps, dtype=float)-Tcold)/d).tolist()
 
 def HC_hourly (temps, dims, conductivity, desired_temp): #function to calculate the heat conduction for hourly time scale
     k=conductivity
     Area=2*(dims[0]*dims[2])+ 2*(dims[1]*dims[2])
     Tcold=desired_temp
     d=dims[3]
-    new_list=[]
-    for i in temps:
-        new_list.append((k*Area)*(i-Tcold)/d)
-    return new_list
+    if d==0: raise ZeroDivisionError("float division by zero") #keep the same error plain-float division gave (array division would silently give inf)
+    return ((k*Area)*(np.asarray(temps, dtype=float)-Tcold)/d).tolist()
 
 k_sand = 0.27  # thermal conductivity of dry sand W/mK
 k_water = 0.6  # thermal conductivity of water W/mK
@@ -132,24 +135,24 @@ location_select=Select(title="Location", value="Puerto Jiménez, Costa Rica", op
 time_select=Select(title="Time Interval", value="12 Months", options=time_ranges, width=340)
 calculate_button=Button(label="Calculate", button_type='success', width=340) #a button that will calculate cost and water needed when clicked
 
+#Interpolating the values for latent heat of evaporation (spline is built once, not on every call)
+_latent_y = [45054, 44883,44627,44456,44200,43988,43774,43602,43345,43172,42911,42738,42475,42030,41579,41120] #latent heat of vaporization array
+_latent_x = [0,5,10,15,20,25,30,35,40,45,50,55,60,70,80,90] #water temperature array
+_latent_interp = interp1d(_latent_x, _latent_y, kind= 'cubic')
 def latent_heat(temp): #function to interpolate latent heat value
-    #Interpolating the values for latent heat of evaporation
-    y = [45054, 44883,44627,44456,44200,43988,43774,43602,43345,43172,42911,42738,42475,42030,41579,41120] #latent heat of vaporization array
-    x = [0,5,10,15,20,25,30,35,40,45,50,55,60,70,80,90] #water temperature array
-    f1 = interp1d(x, y, kind= 'cubic')
-    return f1(temp)
+    return _latent_interp(temp)
 
 latent_out=latent_heat(yearly_temps_df.iloc[2])
 
-def SVP(temp):
-    #Interpolate the values for Saturated Vapor Pressure
-    x=[.01, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+#Interpolate the values for Saturated Vapor Pressure (spline is built once, not on every call)
+_svp_x=[.01, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
        30, 31, 32, 33, 34, 35, 36, 38, 40, 45, 50, 55, 60, 65, 70]
-    y=[0.00611, 0.00813, 0.00872, 0.00935, 0.01072, 0.01228, 0.01312, 0.01402, 0.01497, 0.01598, 0.01705, 0.01818, 0.01938, 0.02064, 0.02198,
+_svp_y=[0.00611, 0.00813, 0.00872, 0.00935, 0.01072, 0.01228, 0.01312, 0.01402, 0.01497, 0.01598, 0.01705, 0.01818, 0.01938, 0.02064, 0.02198,
        0.02339, 0.02487, 0.02645, 0.02810, 0.02985, 0.03169, 0.03363, 0.03567, 0.03782, 0.04008, 0.04246, 0.04496, 0.04759, 0.05034, 0.05324,
        0.05628, 0.05947, 0.06632, 0.07384, 0.09593, .1235, .1576, .1994, .2503, .3119]
-    vals=interp1d(x, y, kind='cubic')
-    return vals(temp)
+_svp_interp=interp1d(_svp_x, _svp_y, kind='cubic')
+def SVP(temp):
+    return _svp_interp(temp)
 
 def water_needed(dims, temp, SVP, rh): #function to calculate the amount of water needed for the chamber to function properly on a yearly time scale
     theta=34.5 #(kg/(m^2*hr))
@@ -157,22 +160,12 @@ def water_needed(dims, temp, SVP, rh): #function to calculate the amount of wate
     A = 18.3036 #constant value
     B = 3816.44 #constant value
     C = -46.13 #constant value
-    p_star=[]
-    p_air=[]
-    evap_rate=[]
-    for i in temp:
-        p_star.append(np.exp(A - B / (C + i + 273))) 
-        # Antoine equation for vapor pressure at outside air
-    for j in range(0, 12):
-        p_air.append(rh.iloc[j]*p_star[j])
-    #for j in p_star:
-     #   p_air.append(rh*j) 
-        # bulk pressure of air at t bulk
-    for x in range(0,12):
-        yy=theta*SA*((p_star[x]-p_air[x])/760) #in L/hour
-        yy=yy*(24*30) #in L/month
-        evap_rate.append(yy)
-    return evap_rate
+    # Antoine equation for vapor pressure at outside air
+    p_star=np.exp(A - B / (C + np.asarray(temp, dtype=float) + 273))[:12]
+    # bulk pressure of air at t bulk
+    p_air=np.asarray(rh, dtype=float)[:12]*p_star
+    yy=theta*SA*((p_star-p_air)/760) #in L/hour
+    return (yy*(24*30)).tolist() #in L/month
 
 def water_needed_hourly(dims, temp, SVP, rh): #function to calculate the amount of water needed for the chamber to function properly on an hourly time scale
     theta=34.5 #(kg/(m^2*hr))
@@ -180,27 +173,14 @@ def water_needed_hourly(dims, temp, SVP, rh): #function to calculate the amount 
     A = 18.3036 #constant value
     B = 3816.44 #constant value
     C = -46.13 #constant value
-    p_star=[]
-    p_air=[]
-    evap_rate=[]
-    for i in temp:
-        p_star.append(np.exp(A - B / (C + i + 273))) 
-        # Antoine equation for vapor pressure at outside air
-    for j in range(0, 24):
-        p_air.append(rh.iloc[0]*p_star[j]) 
-        # bulk pressure of air at t bulk 
-    for x in range(0,24):
-        yy=theta*SA*((p_star[x]-p_air[x])/760) #in L/hour
-       # yy=yy*(1/1000)*(3600) #in L/hour
-        evap_rate.append(yy)
-    return evap_rate
+    # Antoine equation for vapor pressure at outside air
+    p_star=np.exp(A - B / (C + np.asarray(temp, dtype=float) + 273))[:24]
+    # bulk pressure of air at t bulk
+    p_air=np.asarray(rh, dtype=float)[0]*p_star
+    return (theta*SA*((p_star-p_air)/760)).tolist() #in L/hour
 
-vap_init=[]
-for p in yearly_temps_df.iloc[2]:
-    vap_init.append(SVP(p))
-vap1_init=[]
-for p in yearly_temps_df.iloc[2]:
-    vap1_init.append(SVP(p))
+vap_init=SVP(yearly_temps_df.iloc[2])
+vap1_init=vap_init
 
 #getting water for Costa Rica as that will be the initial display
 water_monthly=water_needed(initial_dims, yearly_temps_df.iloc[2], vap_init, yearly_rh_df.iloc[2])
@@ -210,16 +190,10 @@ sourceW=ColumnDataSource(data=dict(time=time_range1, temps=yearly_temps_df.iloc[
 
 #Evaporative Cooling Rate Q/t=mLv/t
 def evap_cool(mass, latent, time): #for yearly time scale
-    cooling_rate=[]
-    for w in range(0,12):
-        cooling_rate.append((mass[w]*latent[w])/100)
-    return cooling_rate
+    return ((np.asarray(mass[:12], dtype=float)*np.asarray(latent)[:12])/100).tolist()
 
 def evap_cool_hourly(mass, latent, time): #for hourly time scale
-    cooling_rate=[]
-    for w in range(0,24):
-        cooling_rate.append((mass[w]*latent[w])/100)
-    return cooling_rate
+    return ((np.asarray(mass[:24], dtype=float)*np.asarray(latent)[:24])/100).tolist()
 
 evap_out=evap_cool(water_monthly, latent_out, time_range1) #calculating inital for Costa Rica for initial display
 source3=ColumnDataSource(data=dict(time=time_range1, evap_out=evap_out)) #data source to store info
@@ -294,24 +268,26 @@ columnsT=[TableColumn(field='name', title='Location', width=160), TableColumn(fi
           TableColumn(field='Day_Price', title='Daily Cost in $', width=90), TableColumn(field='Year_Price', title='Yearly Cost in $', width=100)]
 data_table=DataTable(source=sourceTable, columns=columnsT, width=350, height=200, autosize_mode="none")
 
+def _dew_point_core(temps, rh, time): #vectorized dew point; rh may be a scalar-per-time array (yearly) or a vector (hourly)
+    a = 17.27
+    b = 237.7
+    T = np.asarray(temps, dtype=float)[np.asarray(time, dtype=int)]
+    x = (a * T) / (b + T)
+    return a, b, x
+
 def dew_point(temps, rh, time): #calculating dew point of location at speific time
-    dp_out=[]
-    a = 17.27
-    b = 237.7
-    for t in time:
-        alpha = b * (((a * temps.iloc[t]) / (b + temps.iloc[t])) + np.log(rh.iloc[t]))
-        gamma = a - (((a * temps.iloc[t]) / (b + temps.iloc[t])) + np.log(rh.iloc[t]))
-        dp_out.append(alpha / gamma)
-    return dp_out
+    a, b, x = _dew_point_core(temps, rh, time)
+    log_rh = np.log(np.asarray(rh, dtype=float)[np.asarray(time, dtype=int)])
+    alpha = b * (x + log_rh)
+    gamma = a - (x + log_rh)
+    return (alpha / gamma).tolist()
 def dew_point_hourly(temps, rh, time): #calculating dew point of loction at specific time
-    dp_out=[]
-    a = 17.27
-    b = 237.7
-    for t in time:
-        alpha = b * (((a * temps.iloc[t]) / (b + temps.iloc[t])) + np.log(rh))
-        gamma = a - (((a * temps.iloc[t]) / (b + temps.iloc[t])) + np.log(rh))
-        dp_out.append(alpha / gamma)
-    return dp_out
+    a, b, x = _dew_point_core(temps, rh, time)
+    log_rh = np.log(np.asarray(rh, dtype=float))
+    if log_rh.ndim == 0: #single humidity value -> one dew point per time
+        return (b * (x + log_rh) / (a - (x + log_rh))).tolist()
+    x = x[:, None] + log_rh[None, :] #rh is a (length-1) vector, so every time gets a vector, as before
+    return list((b * x) / (a - x))
 dp_Costa=dew_point(yearly_temps_df.iloc[2], yearly_rh_df.iloc[2], range(0,12)) #dew point for initial Costa Rica ZECC
 
 #creating a graph that shows the ambient temp, outer wall temp, and dew point temp
@@ -359,12 +335,8 @@ def T1_calc(dims, temps, wanted_temp, mat, time_range): #calculating outer wall 
     T4 = -((q * (1 / (h1*A_chamber))) - Tc)
     T3 = -((q * (L1 / (cond*A_innerbrick))) - T4)
     T2 = -((q * (L2 / (k_ws*A_sand))) - T3)
-    T1=[]
-    for i in time_range:
-        abc = (((L3 * h2 * T_bulk.iloc[i]) / k_brick) + T2) / (1 + (L3 * h2) / k_brick)
-        T1.append(abc)
-    #print(T1)
-    return T1
+    Tb = np.asarray(T_bulk, dtype=float)[np.asarray(time_range, dtype=int)]
+    return ((((L3 * h2 * Tb) / k_brick) + T2) / (1 + (L3 * h2) / k_brick)).tolist()
 
 Costa_T1=T1_calc(initial_dims, yearly_temps_df.iloc[2], 18, "Brick", range(0,12))
 sourceDP.data=dict(time=time_range1, temps=yearly_temps_df.iloc[2], dp=dp_Costa, T1=Costa_T1)
@@ -399,21 +371,21 @@ def update_data(attr, old, new): #when slider or drop down menu values get adjus
         
     if time=="12 Months":  #different functions used for calculations depending on if time scale is 24 hours or 12 months
         dims=[length, width, height, thick]
-        out=calc_HC(yearly_temps_df.loc[location], dims, cond, want_temp)
-        vap=[]
-        for p in yearly_temps_df.loc[location]:
-            vap.append(SVP(p))
+        temps=yearly_temps_rows[location] #one row lookup instead of repeated pandas .loc calls
+        rhs=yearly_rh_rows[location]
+        out=calc_HC(temps, dims, cond, want_temp)
+        vap=SVP(temps)
         #recalculating values
-        water=water_needed(dims, yearly_temps_df.loc[location], vap, yearly_rh_df.loc[location])
-        latent=latent_heat(yearly_temps_df.loc[location])
+        water=water_needed(dims, temps, vap, rhs)
+        latent=latent_heat(temps)
         evap=evap_cool(water, latent, time_range1)
-        dp=dew_point(yearly_temps_df.loc[location], yearly_rh_df.loc[location], range(0,12))
-        T1=T1_calc(dims, yearly_temps_df.loc[location], want_temp, mat, range(0,12))
+        dp=dew_point(temps, rhs, range(0,12))
+        T1=T1_calc(dims, temps, want_temp, mat, range(0,12))
         #updating data source values for what to display
         source.data=dict(time=time_range1, output=out)
-        sourceW.data=dict(time=time_range1, temps=yearly_temps_df.loc[location], water=water)
+        sourceW.data=dict(time=time_range1, temps=temps, water=water)
         source3.data=dict(time=time_range1, evap_out=evap)
-        sourceDP.data=dict(time=time_range1, temps=yearly_temps_df.loc[location], dp=dp, T1=T1)
+        sourceDP.data=dict(time=time_range1, temps=temps, dp=dp, T1=T1)
         g1.extra_y_ranges['second'].start=np.min(source3.data['evap_out'])-10000
         g1.extra_y_ranges['second'].end=np.max(source3.data['evap_out'])+10000
         g1.y_range.start=np.min(source.data['output'])-10000
@@ -424,21 +396,21 @@ def update_data(attr, old, new): #when slider or drop down menu values get adjus
         
     elif time=="24 Hours":  #different functions used for calculations depending on if time scale is 24 hours or 12 months
         dims=[length, width, height, thick]
-        out=HC_hourly(daily_temps_df.loc[location], dims, cond, want_temp)
-        vap=[]
-        for p in daily_temps_df.loc[location]:
-            vap.append(SVP(p))
+        temps=daily_temps_rows[location]
+        rhs=daily_rh_rows[location]
+        out=HC_hourly(temps, dims, cond, want_temp)
+        vap=SVP(temps)
         #recalculating values
-        water=water_needed_hourly(dims, daily_temps_df.loc[location], vap, daily_rh.loc[location])
-        latent=latent_heat(daily_temps_df.loc[location])
+        water=water_needed_hourly(dims, temps, vap, rhs)
+        latent=latent_heat(temps)
         evap=evap_cool_hourly(water, latent, time_range)
-        T1=T1_calc(dims, daily_temps_df.loc[location], want_temp, mat, range(0,24))
-        dp=dew_point_hourly(daily_temps_df.loc[location], daily_rh.loc[location], range(0,24))
+        T1=T1_calc(dims, temps, want_temp, mat, range(0,24))
+        dp=dew_point_hourly(temps, rhs, range(0,24))
         #updating data source values for what to display
         source.data=dict(time=time_range, output=out)
-        sourceW.data=dict(time=time_range, temps=daily_temps_df.loc[location], water=water)
+        sourceW.data=dict(time=time_range, temps=temps, water=water)
         source3.data=dict(time=time_range, evap_out=evap)
-        sourceDP.data=dict(time=time_range, temps=daily_temps_df.loc[location], dp=dp, T1=T1)
+        sourceDP.data=dict(time=time_range, temps=temps, dp=dp, T1=T1)
         g1.extra_y_ranges['second'].start=np.min(source3.data['evap_out'])-10
         g1.extra_y_ranges['second'].end=np.max(source3.data['evap_out'])+10
         g1.y_range.start=np.min(source.data['output'])-10
@@ -461,11 +433,11 @@ def button_updates(): #when calculate button is pressed, this function re-calcul
     water=0
     price=0
     if interval=="12 Months": #different functions used for calculations depending on if time scale is 24 hours or 12 months
-        vap=[]
-        for p in yearly_temps_df.loc[location]:
-            vap.append(SVP(p))
+        temps=yearly_temps_rows[location]
+        rhs=yearly_rh_rows[location]
+        vap=SVP(temps)
         #recalculating values
-        water=water_needed(dims, yearly_temps_df.loc[location], vap, yearly_rh_df.loc[location])
+        water=water_needed(dims, temps, vap, rhs)
         price=cost_calc(dims, sum(water), mat)
         tablePriceY.append("$"+str(round(price, 2)))
         tablePriceD.append("$"+str(round((price/365), 2)))
@@ -474,11 +446,11 @@ def button_updates(): #when calculate button is pressed, this function re-calcul
         tableTime.append("12 Months")
         
     elif interval=="24 Hours":  #different functions used for calculations depending on if time scale is 24 hours or 12 months
-        vap1=[]
-        for p in daily_temps_df.loc[location]:
-            vap1.append(SVP(p))
+        temps=daily_temps_rows[location]
+        rhs=daily_rh_rows[location]
+        vap1=SVP(temps)
         #recalculating values
-        water=water_needed_hourly(dims, daily_temps_df.loc[location], vap1, daily_rh.loc[location])
+        water=water_needed_hourly(dims, temps, vap1, rhs)
         price=cost_calc(dims, sum(water), mat)
         tablePriceD.append("$"+str(round(price/365,2)))
         tablePriceY.append("$"+str(round(price, 2)))
@@ -518,6 +490,20 @@ sliders=column(slide_length, slide_height, slide_width, slide_thick, slide_desir
 tab2=TabPanel(child=row(left_page_spacer, column(top_page_spacer, row(diff_temps, left_page_spacer, hourly_temps), height1, row(humid, left_page_spacer, mapp))), title="Climate Data")
 tab1=TabPanel(child=row(left_page_spacer, column(top_page_spacer, row(selecters, left_page_spacer, sliders), height1, row(g4, left_page_spacer, g1), height2, calculate_button, data_table)), title="Heat Transfer & Essential Temps")
 tabs=Tabs(tabs=[tab1, tab2])
+
+# The second tab is attached the first time it is opened, so the page sends
+# and renders only the first tab's plots when it loads.
+deferred_tab_child = tabs.tabs[1].child
+tabs.tabs[1].child = Div(text="Loading…", margin=(20, 20, 20, 20))
+
+
+def attach_deferred_tab(attr, old, new):
+    global deferred_tab_child
+    if new == 1 and deferred_tab_child is not None:
+        tabs.tabs[1].child, deferred_tab_child = deferred_tab_child, None
+
+
+tabs.on_change("active", attach_deferred_tab)
 
 updates=[location_select, time_select, select_material, slide_length, slide_height, slide_width, slide_thick, slide_desired_temp]
 for u in updates: #when any of the slider values are changed or drop down menu has a new selection, this will then call the update_data function which will then make appropriate adjustments to graphs and table
