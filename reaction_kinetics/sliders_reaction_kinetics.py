@@ -32,10 +32,11 @@ def dconc_dt(conc, t, params):
     O_AB, O_BC, k_AB, k_BC = params
 
     # create df_dt vector
-    df_dt = [-k_AB * np.power(vec_A,O_AB), k_AB * np.power(vec_A,O_AB) - k_BC * np.power(vec_B,O_BC),
-             k_BC * np.power(vec_B,O_BC)]
+    # Compute each rate term once (np.power kept: it returns inf instead of raising on overflow).
+    rate_AB = k_AB * np.power(vec_A, O_AB)
+    rate_BC = k_BC * np.power(vec_B, O_BC)
 
-    return df_dt
+    return [-rate_AB, rate_AB - rate_BC, rate_BC]
 
 # Set up data
 t_start = 0.0
@@ -120,11 +121,9 @@ def update_bar(time_value=None):
         time_value = slider_time.value
 
     data = source.data
-    vbar_top_temp = [
-        np.interp(time_value, data['vec_time'], data['int_vec_A']),
-        np.interp(time_value, data['vec_time'], data['int_vec_B']),
-        np.interp(time_value, data['vec_time'], data['int_vec_C']),
-    ]
+    # vec_time is a uniform grid, so interpolate all three species in one pass.
+    vbar_top_temp = [np.interp(time_value, vec_time, data[name])
+                     for name in ('int_vec_A', 'int_vec_B', 'int_vec_C')]
     source_vbar.data = dict(
         specie_names=specie_names,
         vbar_top=vbar_top_temp,
