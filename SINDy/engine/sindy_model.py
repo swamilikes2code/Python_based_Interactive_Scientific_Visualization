@@ -2,7 +2,104 @@
 
 import pysindy as ps
 import numpy as np
+from scipy.integrate import solve_ivp
 from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+
+
+# ----------------------------------------------------------------------
+# Fast forward simulation
+# ----------------------------------------------------------------------
+# pysindy's SINDy.simulate() calls model.predict() at every solver step.
+# predict() goes through the sklearn pipeline and costs ~0.3-0.9 ms per
+# call, and the default LSODA tolerances (1e-12) need thousands of calls,
+# so one simulation took 0.2-1.5 s, and a diverging model could block the
+# Bokeh server for close to a minute. A fitted SINDy model is just
+# dx/dt = Xi @ Theta(x), so we evaluate the library terms directly with
+# numpy (a few microseconds) and stop as soon as the state blows up.
+
+# Same integrator settings as pysindy's default, so trajectories match.
+_SIM_KWS = {"method": "LSODA", "rtol": 1e-12, "atol": 1e-12}
+# A state this many times larger than max(1, |x0|) is treated as divergence.
+_DIVERGENCE_FACTOR = 1e10
+
+
+def _library_features(lib):
+    """Return a fast x -> Theta(x) for the libraries this app builds, else None."""
+    if isinstance(lib, ps.ConcatLibrary):
+        parts = [_library_features(sub) for sub in lib.libraries]
+        if any(part is None for part in parts):
+            return None
+        return lambda x: np.concatenate([part(x) for part in parts])
+    if isinstance(lib, ps.PolynomialLibrary):
+        powers = np.asarray(lib.powers_)
+        return lambda x: np.prod(x ** powers, axis=1)
+    if isinstance(lib, ps.FourierLibrary):
+        freq, feat, use_sin = [], [], []
+        for i in range(lib.n_frequencies):
+            for j in range(lib.n_features_in_):
+                for is_sin, included in ((True, lib.include_sin), (False, lib.include_cos)):
+                    if included:
+                        freq.append(i + 1)
+                        feat.append(j)
+                        use_sin.append(is_sin)
+        freq, feat, use_sin = np.array(freq, dtype=float), np.array(feat), np.array(use_sin)
+        return lambda x: np.where(use_sin, np.sin(freq * x[feat]), np.cos(freq * x[feat]))
+    return None
+
+
+def fast_rhs(model, x_probe):
+    """
+    Return rhs(t, x) equal to model.predict() but without its per-call
+    overhead, or None when the model is not a library this function knows.
+    The result is checked against model.predict() before it is used.
+    """
+    if not isinstance(model, ps.SINDy):
+        return None
+    try:
+        features = _library_features(model.feature_library)
+        if features is None:
+            return None
+        coef = np.asarray(model.coefficients(), dtype=float)
+        x_probe = np.asarray(x_probe, dtype=float).ravel()
+        for probe in (x_probe, x_probe * 0.9 + 0.37):
+            expected = np.asarray(model.predict(probe[np.newaxis, :]))[0]
+            if not np.allclose(coef @ features(probe), expected, rtol=1e-9, atol=1e-12):
+                return None
+    except Exception:
+        return None
+    return lambda _t, x: coef @ features(x)
+
+
+class _Diverged(Exception):
+    pass
+
+
+def integrate_model(model, x0, t):
+    """
+    Forward-simulate a fitted SINDy model like model.simulate(x0, t).
+    If the trajectory diverges, it stops at once and returns inf, so the
+    callers' existing inf/nan checks report it instead of grinding on.
+    """
+    t = np.asarray(t, dtype=float)
+    x0 = np.asarray(x0, dtype=float).ravel()
+    rhs = fast_rhs(model, x0)
+    if rhs is None:
+        return model.simulate(x0, t)
+
+    limit = _DIVERGENCE_FACTOR * max(1.0, float(np.max(np.abs(x0))))
+
+    def guarded_rhs(t_val, x):
+        if not np.all(np.abs(x) < limit):  # also catches inf and nan
+            raise _Diverged
+        return rhs(t_val, x)
+
+    try:
+        sol = solve_ivp(guarded_rhs, (t[0], t[-1]), x0, t_eval=t, **_SIM_KWS)
+    except _Diverged:
+        return np.full((len(t), len(x0)), np.inf)
+    if sol.status != 0:
+        raise RuntimeError(sol.message)
+    return sol.y.T
 
 
 class SINDyEngine:
@@ -237,7 +334,7 @@ class SINDyEngine:
             print("Warning: Model is not fitted.")
             return None
         try:
-            result = self.model.simulate(x0, t_range)
+            result = integrate_model(self.model, x0, t_range)
         except Exception as e:
             raise RuntimeError(f"Simulate failed: {e}")
         if np.any(np.isinf(result)) or np.any(np.isnan(result)):
@@ -249,7 +346,7 @@ class SINDyEngine:
 
     def simulate_with_model(self, model_instance, x0, t):
         try:
-            result = model_instance.simulate(x0, t)
+            result = integrate_model(model_instance, x0, t)
         except Exception as e:
             raise RuntimeError(f"Simulation failed: {e}") from e
         if result is None or not np.isfinite(result).all():
