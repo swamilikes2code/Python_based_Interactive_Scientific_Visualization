@@ -69,19 +69,29 @@ def health_cap_effect(health_capacity, Is_h): #function that shows death rates a
     return hcd, hcr    
 
 # The SIR model differential equations.
+# (plain Python floats and shared sub-expressions are used because solve_ivp calls this thousands of times per solve;
+#  every expression keeps the original operation order, so results are identical)
 def deriv(t, y, N, vaccination_rate, beta_A_uk, beta_A_k, beta_S_nh, beta_S_h, gamma, gamma_hosp, nat_death, death_rate_S, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate_inc, t_vac, health_capacity):
-    S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = y
-    v_freq=vac_freq(t_vac, t, vaccination_rate)
+    S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = y.tolist()
+    v_freq=vaccination_rate*(math.atan(t-t_vac)+(math.pi/2)) #same as vac_freq(t_vac, t, vaccination_rate)
     test_rate=.001*t*test_rate_inc
-    hce=health_cap_effect(health_capacity, Is_h)
+    diff=(health_capacity-Is_h) #same as health_cap_effect(health_capacity, Is_h)
+    hce0=1+((0.5*exp(-diff))/(1+exp(-diff)))
+    hce1=0.7+((0.3*exp(diff))/(1+exp(diff)))
+    #infection terms are shared by dSdt and dEdt
+    inf1=beta_S_nh * sd* S * Is_nh / N
+    inf2=beta_S_h * S * Is_h / N
+    inf3=beta_A_uk * sd * S * Ia_uk / N
+    inf4=beta_A_k * sd * S * Ia_k / N
+    vacc=v_freq*v_eff*S
     #below are the 8 ODEs for each of the 8 classes 
-    dSdt = (-beta_S_nh * sd* S * Is_nh / N)-(beta_S_h * S * Is_h / N)-(beta_A_uk * sd * S * Ia_uk / N)-(beta_A_k * sd * S * Ia_k / N)-(nat_death*S)+(nat_birth*(N-D))+(return_rate*R)-(v_freq*v_eff*S)
-    dEdt = (beta_S_nh * sd* S * Is_nh / N)+(beta_S_h * S * Is_h / N)+(beta_A_uk * sd * S * Ia_uk / N)+(beta_A_k * sd * S * Ia_k / N) - (E_to_I_forA * E)-(E_to_I_forS*E)-(nat_death*E)
+    dSdt = (-inf1)-inf2-inf3-inf4-(nat_death*S)+(nat_birth*(N-D))+(return_rate*R)-vacc
+    dEdt = inf1+inf2+inf3+inf4 - (E_to_I_forA * E)-(E_to_I_forS*E)-(nat_death*E)
     dIa_uk_dt= (E_to_I_forA*E)-(nat_death*Ia_uk)-(gamma*Ia_uk)-(test_rate*Ia_uk)
     dIa_k_dt =(test_rate*Ia_uk)-(nat_death*Ia_k)-(gamma*Ia_k)
     dIs_nh_dt = (E_to_I_forS*E)-(nat_death*Is_nh)-(death_rate_S*Is_nh)-(gamma*Is_nh)-(hosp*Is_nh)
-    dIs_h_dt = (hosp*Is_nh)-(hce[0]*nat_death*Is_h)-(hce[1]*death_rate_hosp*Is_h)-(gamma_hosp*Is_h)
-    dRdt = (gamma * (Ia_uk+Ia_k+Is_nh))+(gamma_hosp*Is_h)-(nat_death*R)-(return_rate*R)+(v_freq*v_eff*S)
+    dIs_h_dt = (hosp*Is_nh)-(hce0*nat_death*Is_h)-(hce1*death_rate_hosp*Is_h)-(gamma_hosp*Is_h)
+    dRdt = (gamma * (Ia_uk+Ia_k+Is_nh))+(gamma_hosp*Is_h)-(nat_death*R)-(return_rate*R)+vacc
     dDdt=nat_death*(S+E+Ia_uk+Ia_k+Is_nh+Is_h+R)+(death_rate_S*Is_nh)+(death_rate_hosp*Is_h)
     return dSdt, dEdt, dIa_uk_dt, dIa_k_dt, dIs_nh_dt, dIs_h_dt, dRdt, dDdt
 
@@ -91,7 +101,7 @@ y0 = S0, E0, Ia_uk0, Ia_k0, Is_nh0, Is_h0, R0, D0
 ret = solve_ivp(deriv, t_span=(0,365), y0=y0, t_eval=t, args=(N, vaccination_rate_t0, beta_A_uk, beta_A_k, beta_S_nh, beta_S_h, gamma, gamma_hosp, nat_death, death_rate_S, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate_inc, t_vac, health_capacity))
 S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = ret.y #solving the system of ODEs
 #Creating a data source for all of class values over time 
-sourcePops=ColumnDataSource(data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h, R=R, D=D, hc=([health_capacity]*len(t))))
+sourcePops=ColumnDataSource(data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h, R=R, D=D, hc=np.full(len(t), health_capacity)))
 #hover_line=HoverTool(names=["S_line", "E_line"])
 #creating a graph with lines for the different classes of the model
 # pops=figure(title="SEIR Model Class Populations", x_axis_label="Time (in days)", y_axis_label="Proportion of people in each class", tools=TOOLS, aspect_ratio=4/3, height=450, width=600, margin=(10, 20, 10, 40))
@@ -176,7 +186,8 @@ def update_data(attr, old, new): #when slider values are adjusted this function 
     #re-solving the system of ODEs with the new parameter values from the sliders
     ret = solve_ivp(deriv, t_span=(0,365), y0=y0, t_eval=t, args=(N, vaccination_rate_t, A_infect_rate, A_k_infect, S_infect_rate, beta_S_h, recov_rate, gamma_hosp, nat_death, death_rate, death_rate_hosp, E_to_I_forA, E_to_I_forS, return_rate, sd, test_rate, vaccine, health_cap))
     S, E, Ia_uk, Ia_k, Is_nh, Is_h, R, D = ret.y
-    sourcePops.data=dict(time=t, S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h,  R=R, D=D, hc=([health_cap]*len(t)))
+    #only the columns that change are updated ('time' is fixed), which skips Bokeh re-validating every value of the whole data dict
+    sourcePops.data.update(S=S, E=E, Ia_uk=Ia_uk, Ia_k=Ia_k, Is_nh=Is_nh, Is_h=Is_h, R=R, D=D, hc=np.full(len(t), health_cap))
     data_for_table.data=dict(names=rate_names, values=[nat_birth, nat_death, N, A_infect_rate, beta_A_k, S_infect_rate, beta_S_h, return_rate, E_to_I_forA, E_to_I_forS, "0.001*t*"+str(test_rate), hosp, recov_rate, gamma_hosp, death_rate, death_rate_hosp, np.around(vaccination_rate_t, 3), 1-sd])
 
 #this calls the update_data function when slider values are adjusted
@@ -269,22 +280,18 @@ bar_hover=HoverTool(tooltips=[("Current Proportion", "@tall")])
 bargraph.add_tools(bar_hover)
 
 
+#the class values never change after the initial solve, so node sizes and bar heights for every day are computed once (vectorized)
+_by_class=np.array([Sb, Eb, Ia_ukb, Ia_kb, Is_nhb, Is_hb, Rb, Db]) #shape (8, days)
+_node_sizes=_by_class.copy()
+_node_sizes[[0, 6]]/=2.3 #Susceptible and Recovered are drawn at reduced size
+_node_sizes=_node_sizes.T.tolist() #one list of 8 sizes per day
+_bar_heights=(_by_class/1000).T.tolist() #one list of 8 proportions per day
+
 def update_data_bubble(attr, old, new): #when time slider value changes the graphs update to show class sizes at that specific time
     t=time_slider.value #current time
-    #retrieving class values for time t
-    newS=Sb[t]
-    newE=Eb[t]
-    newI1=Ia_ukb[t]
-    newI2=Ia_kb[t]
-    newI3=Is_nhb[t]
-    newI4=Is_hb[t]
-    newR=Rb[t]
-    newD=Db[t]
-    new_dict=[newS/2.3, newE, newI1, newI2, newI3, newI4, newR/2.3, newD]
-    new_bar=[newS/1000, newE/1000, newI1/1000, newI2/1000, newI3/1000, newI4/1000, newR/1000, newD/1000]
-    #updating graph values
-    graph_renderer.node_renderer.data_source.data["size"] = new_dict
-    bar_source.data=dict(tall=new_bar, names=class_names, colors=Colorblind8)
+    #updating graph values with the precomputed class values for time t
+    graph_renderer.node_renderer.data_source.data["size"] = list(_node_sizes[t])
+    bar_source.data=dict(tall=list(_bar_heights[t]), names=class_names, colors=Colorblind8)
 
 def animate_update():
     if time_slider.value < time_slider.end:
@@ -364,5 +371,19 @@ tabB=TabPanel(child=row(large_left_page_spacer, column(top_page_spacer, pops, la
 # Putting it all together for final output
 # tabs=Tabs(tabs=[tabA, tabB, tabC])
 tabs=Tabs(tabs=[tabA, tabB])
+
+# The second tab is attached the first time it is opened, so the page sends
+# and renders only the first tab's plots when it loads.
+deferred_tab_child = tabs.tabs[1].child
+tabs.tabs[1].child = Div(text="Loading…", margin=(20, 20, 20, 20))
+
+
+def attach_deferred_tab(attr, old, new):
+    global deferred_tab_child
+    if new == 1 and deferred_tab_child is not None:
+        tabs.tabs[1].child, deferred_tab_child = deferred_tab_child, None
+
+
+tabs.on_change("active", attach_deferred_tab)
 curdoc().add_root(tabs)
 curdoc().title="Modeling Infectious Disease Outbreaks"
