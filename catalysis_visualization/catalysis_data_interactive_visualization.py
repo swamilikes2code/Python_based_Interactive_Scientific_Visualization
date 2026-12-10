@@ -1,4 +1,6 @@
+from functools import partial
 from pathlib import Path
+import threading
 from bokeh.models.widgets.markups import Div
 import numpy as np
 import pandas as pd
@@ -15,6 +17,8 @@ from sklearn.preprocessing import StandardScaler, PolynomialFeatures
 from sklearn.cluster import KMeans
 from sklearn.svm import SVC
 from sklearn.decomposition import PCA
+
+import catalysis_cache
 
 ######################### prepare dataset #########################
 df_catalysis_dataset = pd.read_csv(
@@ -828,25 +832,61 @@ class_scores_table = DataTable(source=class_scores_source, columns=class_scores_
                                header_row=False, index_position=None, width=380)
 
 
-def update_classification():
-    x_name = []  # list of attributes
-    for choice in svm_select_x.value:
-        x_name.append(svm_x_choices[choice])
-    svm_x = class_sample_data[x_name]
+def fit_svm(features, kernel):
+    svm_x = class_sample_data[list(features)]
     X_train, X_test, y_train, y_test = train_test_split(svm_x, svm_target,
                                                         train_size=0.8, random_state=0)
-    svclassifier = SVC(kernel=svm_choices[svm_select_model.value], C=1,
+    svclassifier = SVC(kernel=kernel, C=1,
                        decision_function_shape='ovr',
                        gamma=1, degree=2).fit(X_train, y_train)
     y_test_pred = svclassifier.predict(X_test)
-    y_train_pred = svclassifier.predict(X_train)
+    accuracy = float(np.mean(y_test_pred == y_test))  # same as svclassifier.score
+    return y_test, y_test_pred, accuracy
+
+
+# SVM training can take seconds (the polynomial kernel on unscaled features
+# takes over 10 s), so it runs in a thread instead of blocking the Bokeh
+# server for every user. Results are shared by all sessions in this process.
+classification_document = curdoc()
+classification_job = [0]
+
+
+def update_classification():
+    features = tuple(svm_x_choices[choice] for choice in svm_select_x.value)
+    kernel = svm_choices[svm_select_model.value]
     classification_svm_model.xaxis.axis_label = select_class_x_axis.value
     classification_svm_model.yaxis.axis_label = select_class_y_axis.value
     classification_svm_source.data = dict(x=class_sample_data[svm_x_choices[select_class_x_axis.value]],
                                           y=class_sample_data[svm_x_choices[select_class_y_axis.value]],
                                           color=np.where(class_sample_data['classifier'] == 1, "red", "blue"))
+    classification_job[0] += 1
+    job = classification_job[0]
+    classification_svm_model.title.text = "SVM (training…)"
+
+    def worker():
+        try:
+            result = catalysis_cache.cached(("svm", features, kernel),
+                                            partial(fit_svm, features, kernel))
+        except Exception as error:
+            classification_document.add_next_tick_callback(
+                partial(show_classification, job, None, error))
+        else:
+            classification_document.add_next_tick_callback(
+                partial(show_classification, job, result, None))
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def show_classification(job, result, error):
+    if job != classification_job[0]:
+        return  # the user changed a setting while this model was training
+    if error is not None:
+        classification_svm_model.title.text = f"SVM (error: {error})"
+        return
+    classification_svm_model.title.text = "SVM"
+    y_test, y_test_pred, accuracy = result
     cm = confusion_matrix(y_test, y_test_pred)
-    tn, fp, fn, tp = confusion_matrix(y_test, y_test_pred).ravel()
+    tn, fp, fn, tp = cm.ravel()
     confusion = pd.DataFrame(data=cm,
                              columns=["Actual C2s over 40",
                                       "Actual C2s below 40"],
@@ -864,17 +904,12 @@ def update_classification():
     )
 
     class_scores_source.data["data"] = np.around([
-        svclassifier.score(X_test, y_test),
+        accuracy,
         recall_score(y_test, y_test_pred),
         f1_score(y_test, y_test_pred),
         (tp/(tp+fn)),
         (tn/(tn+fp))
     ], decimals=4)
-    # Get support vector indices
-    support_vector_indices = svclassifier.support_
-    # Get number of support vectors per class
-    support_vectors_per_class = svclassifier.n_support_
-    support_vectors = svclassifier.support_vectors_
 
 ###########################################################################
 
@@ -922,16 +957,26 @@ tab5 = TabPanel(child=row(left_page_spacer, column(top_page_spacer, svm_layout))
 tabs = Tabs(tabs=[tab1, tab2, tab3, tab4, tab5])
 
 update()  # initial load of the data
-# Train each model when its tab is first shown. Widgets refresh it thereafter.
+# Only the first tab goes to the browser when the page opens. The other tabs
+# hold a light placeholder, and their plots are attached (and their models
+# trained) the first time the tab is shown. This keeps the initial document
+# small, so the server builds and the browser renders it much faster.
 pending_tab_updates = {
+    1: (),
     2: (update_regression,),
     3: (update_unsuper_learning, kmean_preset),
     4: (update_classification,),
 }
+deferred_tab_children = {}
+for index in pending_tab_updates:
+    panel = tabs.tabs[index]
+    deferred_tab_children[index] = panel.child
+    panel.child = Div(text="Loading…", margin=(20, 20, 20, 20))
 
 
 def populate_tab(attr, old, new):
     if new in pending_tab_updates:
+        tabs.tabs[new].child = deferred_tab_children.pop(new)
         for refresh in pending_tab_updates[new]:
             refresh()
         del pending_tab_updates[new]
