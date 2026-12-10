@@ -283,15 +283,9 @@ def lock_in_setup():
                 data_table.columns = table_cols
             doc.add_next_tick_callback(update_table_cols)
 
-            model_map = {
-                "GP": GaussianProcessRegressor(normalize_y=True), 
-                "RF": RandomForestRegressor(n_estimators=100), 
-                "ET": ExtraTreesRegressor(n_estimators=100)
-            }
-
             optimizer = Optimizer(
                 dimensions=dimensions,
-                base_estimator=model_map[config['surrogate_model']],
+                base_estimator=_make_surrogate(config['surrogate_model']),
                 acq_func=config['acq_func'],
                 n_initial_points=config['initial_random_points']
             )
@@ -345,6 +339,27 @@ def error_callback(e):
     update_status(f"❌ Error during worker execution: {e}", is_error=True)
     set_ui_state(phase='setup')
 
+def _make_surrogate(name):
+    """Builds only the selected surrogate model (the others were built and discarded before)."""
+    from skopt.learning import ExtraTreesRegressor, GaussianProcessRegressor, RandomForestRegressor
+    if name == "GP":
+        return GaussianProcessRegressor(normalize_y=True)
+    if name == "RF":
+        return RandomForestRegressor(n_estimators=100)
+    if name == "ET":
+        return ExtraTreesRegressor(n_estimators=100)
+    raise KeyError(name)
+
+def _predict_mean_internal(model, space, points):
+    """Surrogate mean (internal objective) for many points in one batched call."""
+    from skopt.learning import GaussianProcessRegressor
+    X_transformed = space.transform(points)
+    if isinstance(model, GaussianProcessRegressor):
+        return np.asarray(model.predict(X_transformed)).ravel()
+    # Tree ensembles: one batched predict per tree, then the mean over trees per point.
+    per_tree = np.array([tree.predict(X_transformed) for tree in model.estimators_])
+    return np.mean(np.ascontiguousarray(per_tree.T), axis=1)
+
 def suggest_next_experiment():
     """
     Asks the optimizer for the next point and displays it with predictions,
@@ -385,12 +400,7 @@ def suggest_next_experiment():
                     update_status(f"🔄 Performing warm restart {current_restarts_count}/{MAX_RESTARTS}...")
                     
                     # Re-initialize the optimizer with the existing history
-                    model_map = {
-                        "GP": GaussianProcessRegressor(normalize_y=True), 
-                        "RF": RandomForestRegressor(n_estimators=100), 
-                        "ET": ExtraTreesRegressor(n_estimators=100)
-                    }
-                    optimizer.base_estimator = model_map[surrogate_select.value]
+                    optimizer.base_estimator = _make_surrogate(surrogate_select.value)
                     optimizer.acq_func = acq_func_select.value
                     
                 suggested_x = optimizer.ask()
@@ -403,14 +413,8 @@ def suggest_next_experiment():
                     model = optimizer.models[-1]
                     scored_candidates = []
                     
-                    for candidate_p in candidate_points:
-                        X_transformed = optimizer.space.transform([candidate_p])
-                        if isinstance(model, GaussianProcessRegressor):
-                            predicted_mean_internal = model.predict(X_transformed)[0]
-                        else:
-                            predictions = np.array([tree.predict(X_transformed)[0] for tree in model.estimators_])
-                            predicted_mean_internal = np.mean(predictions)
-                        
+                    candidate_means = _predict_mean_internal(model, optimizer.space, candidate_points)
+                    for candidate_p, predicted_mean_internal in zip(candidate_points, candidate_means):
                         predicted_value = -predicted_mean_internal if maximize_objective else predicted_mean_internal
                         scored_candidates.append((predicted_value, candidate_p))
                     
@@ -517,8 +521,10 @@ def process_and_plot_latest_results():
         convergence_source.data = dict(iter=[], best_value=[])
         return
 
+    # Single pass: first strict improvement defines the best point; the running best feeds the convergence plot.
     best_idx = 0
     current_best_objective = -float('inf') if maximize_objective else float('inf')
+    best_values_so_far = []
 
     for idx, (_, y_internal) in enumerate(experiment_history):
         y_display = -y_internal if maximize_objective else y_internal
@@ -526,6 +532,7 @@ def process_and_plot_latest_results():
            (not maximize_objective and y_display < current_best_objective):
             current_best_objective = y_display
             best_idx = idx
+        best_values_so_far.append(current_best_objective)
 
     best_x = experiment_history[best_idx][0]
     best_y_display = -experiment_history[best_idx][1] if maximize_objective else experiment_history[best_idx][1]
@@ -538,16 +545,6 @@ def process_and_plot_latest_results():
     best_result_div.text = results_html
 
     iters = list(range(1, len(experiment_history) + 1))
-    best_values_so_far = []
-    
-    current_best_plot = -float('inf') if maximize_objective else float('inf')
-    for _, y_val_internal in experiment_history:
-        y_val_display = -y_val_internal if maximize_objective else y_val_internal
-        if (maximize_objective and y_val_display > current_best_plot) or \
-           (not maximize_objective and y_val_display < current_best_plot):
-            current_best_plot = y_val_display
-        best_values_so_far.append(current_best_plot)
-
     convergence_source.data = {'iter': iters, 'best_value': best_values_so_far}
 
 def reset_all():
@@ -914,3 +911,15 @@ def on_doc_ready(event):
     initial_data_header_row.visible = False
 
 doc.on_event("document_ready", on_doc_ready)
+
+
+def _warm_imports():
+    # Pre-import the heavy libraries off the UI thread so the first button click is not slowed by them.
+    try:
+        from skopt import Optimizer  # noqa: F401
+        from skopt.space import Real  # noqa: F401
+        from skopt.learning import ExtraTreesRegressor, GaussianProcessRegressor, RandomForestRegressor  # noqa: F401
+    except Exception:
+        pass
+
+threading.Thread(target=_warm_imports, daemon=True).start()
