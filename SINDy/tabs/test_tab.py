@@ -35,6 +35,7 @@ import io
 from app_paths import DATA_DIR
 from scipy.integrate import solve_ivp
 from engine.check_datafile import check_upload_size, validate_dataframe
+from engine.sindy_model import fast_rhs
 
 
 def _validate_test_columns(df, expected_names, n_model_vars):
@@ -381,10 +382,14 @@ def test_tab_layout(engine, trained_model_storage):
         if column_error:
             return None, column_error
 
-        def rhs(t_val, x):
-            # model_instance.predict expects a 2D array of shape (1, n_features);
-            # solve_ivp passes/expects flat 1D state vectors, hence the reshape/flatten.
-            return model_instance.predict(np.array(x).reshape(1, -1)).flatten()
+        # fast_rhs evaluates the same equations as predict() without its
+        # per-call sklearn overhead; fall back to predict() if unsupported.
+        rhs = fast_rhs(model_instance, X[0, :])
+        if rhs is None:
+            def rhs(t_val, x):
+                # model_instance.predict expects a 2D array of shape (1, n_features);
+                # solve_ivp passes/expects flat 1D state vectors, hence the reshape/flatten.
+                return model_instance.predict(np.array(x).reshape(1, -1)).flatten()
 
         # ── ROBUSTNESS FIX ──────────────────────────────────────────────
         # solve_ivp does not catch exceptions raised inside the RHS
